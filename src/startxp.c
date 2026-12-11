@@ -20,7 +20,7 @@
 #include <stdlib.h>
 #include <wchar.h>
 
-enum { SEARCH = 100, VIEW, OPTIONS, PINS_TOGGLE, FOLDER_BACK, FOLDER_CLOSE, TOGGLE = WM_APP + 1, CHECK_FOREGROUND, NATIVE_SHOWN, OPEN_MENU, DISMISS_MENU };
+enum { SEARCH = 100, VIEW, OPTIONS, PINS_TOGGLE, FOLDER_BACK, FOLDER_CLOSE, TOGGLE = WM_APP + 1, CHECK_FOREGROUND, NATIVE_SHOWN, OPEN_MENU, DISMISS_MENU, SYNC_START_BUTTON };
 enum { XP_ACCOUNT_HEIGHT = 64, ACCOUNT_FRAME_SIZE = 62, ACCOUNT_PICTURE_SIZE = 48 };
 enum { SEARCH_BAR_HEIGHT = 46, FOOTER_HEIGHT = 44, SIDEBAR_WIDTH = 155, CLASSIC_EDGE = 2, PROGRAM_BOTTOM = 1 };
 enum { SYSTEM_FIRST = 300, SESSION_LOGOFF = 320, SESSION_SHUTDOWN };
@@ -85,9 +85,9 @@ static HWINEVENTHOOK foregroundHook, nativeShowHook;
 static HWND nativeMenu, passiveForeground;
 static BOOL openingMenu;
 enum { NATIVE_RECOVERY_TIMER = 1, NATIVE_RECOVERY_TICK = 25,
-       NATIVE_HIDE_DELAY = 125, NATIVE_QUIET_TIME = 75, NATIVE_RECOVERY_TIMEOUT = 1000 };
+       NATIVE_RETRY_DELAY = 125, NATIVE_QUIET_TIME = 250, NATIVE_RECOVERY_TIMEOUT = 1000 };
 static DWORD nativeStarted, nativeDismissedAt, nativeQuietSince;
-static BOOL nativeHideRequested, nativeQuiet;
+static BOOL nativeDismissRetried, nativeQuiet;
 static HIMAGELIST largeIcons, smallIcons;
 static WCHAR settings[MAX_PATH];
 enum { GRID, LIST, CATEGORY };
@@ -277,7 +277,12 @@ static void hide_menu(void)
     if (captured && (captured == content || captured == folderList))
         ReleaseCapture();
     passiveForeground = NULL;
-    ShowWindow(window, SW_HIDE);
+    RECT exposed;
+    if (IsWindowVisible(window) && GetWindowRect(window, &exposed)) {
+        ShowWindow(window, SW_HIDE);
+        RedrawWindow(GetDesktopWindow(), &exposed, NULL,
+                     RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    }
     close_folder();
 }
 
@@ -625,7 +630,7 @@ static void layout(void)
     RECT rect = client(window);
     int width = rect.right, height = rect.bottom;
     int contentTop = accountHeight + SEARCH_BAR_HEIGHT;
-    int contentLeft = showSystemLinks ? SIDEBAR_WIDTH : 0;
+    int contentLeft = showSystemLinks ? SIDEBAR_WIDTH + programLeftEdge : 0;
     int available = height - contentTop - FOOTER_HEIGHT - 20;
     int linkStep = max(17, min(29, available / (int)ARRAYSIZE(systemButtons)));
     int linkGap = linkStep >= 26 ? 10 : 4;
@@ -721,6 +726,20 @@ static void paint_outer_edge(HDC dc, RECT pane, BOOL left)
 
 static void paint_program_frame(HDC dc, RECT programs)
 {
+    if (showSystemLinks) {
+        RECT divider = {programs.left, programs.top + program_top_edge(),
+                        programs.left + programLeftEdge, programs.bottom - PROGRAM_BOTTOM};
+        int saved = SaveDC(dc);
+        if (saved) {
+            IntersectClipRect(dc, divider.left, divider.top, divider.right, divider.bottom);
+            RECT background = programs;
+            background.right -= programRightEdge;
+            background.bottom = divider.bottom;
+            draw_panel(dc, background, SPP_PROGLIST, COLOR_WINDOW);
+            if (!theme) DrawEdge(dc, &background, EDGE_SUNKEN, BF_LEFT);
+            RestoreDC(dc, saved);
+        }
+    }
     paint_outer_edge(dc, programs, FALSE);
     RECT lower = {programs.left, programs.bottom - PROGRAM_BOTTOM,
                   programs.right - programRightEdge, programs.bottom};
@@ -920,6 +939,14 @@ static void paint_entry(HDC dc, int index, RECT rect)
     }
 }
 
+static RECT program_background(HWND hwnd)
+{
+    RECT background = client(hwnd);
+    if (showSystemLinks) background.left -= programLeftEdge;
+    background.top -= program_top_edge();
+    return background;
+}
+
 static void paint_content(HWND hwnd)
 {
     PAINTSTRUCT paint;
@@ -936,9 +963,7 @@ static void paint_content(HWND hwnd)
     HBITMAP image = buffer ? CreateCompatibleBitmap(dc, rect.right, rect.bottom) : NULL;
     HBITMAP previous = image ? SelectObject(buffer, image) : NULL;
     HDC target = previous ? buffer : dc;
-    RECT background = rect;
-    background.top -= program_top_edge();
-    draw_panel(target, background, SPP_PROGLIST, COLOR_WINDOW);
+    draw_panel(target, program_background(hwnd), SPP_PROGLIST, COLOR_WINDOW);
     HFONT oldFont = SelectObject(target, menuFont);
     SetBkMode(target, TRANSPARENT);
     for (size_t i = 0; i < entryCount; ++i) {
@@ -1466,7 +1491,7 @@ static void replace_native_start(HWND hwnd)
     }
     nativeMenu = hwnd;
     nativeDismissedAt = now;
-    nativeHideRequested = FALSE;
+    nativeDismissRetried = FALSE;
     cancel_native_start(hwnd);
 }
 
@@ -1485,9 +1510,9 @@ static void update_native_recovery(void)
         }
         if (stock != nativeMenu)
             replace_native_start(stock);
-        else if (!nativeHideRequested && now - nativeDismissedAt >= NATIVE_HIDE_DELAY) {
-            nativeHideRequested = TRUE;
-            ShowWindowAsync(stock, SW_HIDE);
+        else if (!nativeDismissRetried && now - nativeDismissedAt >= NATIVE_RETRY_DELAY) {
+            nativeDismissRetried = TRUE;
+            cancel_native_start(stock);
         }
         return;
     }
@@ -1544,13 +1569,19 @@ static void open_menu(void)
     SetWindowPos(window, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
     if (GetWindowTextLengthW(search)) SetWindowTextW(search, L"");
     set_scroll(0);
+    stock = integrationEnabled ? visible_native_start() : NULL;
+    if (stock) {
+        openingMenu = FALSE;
+        replace_native_start(stock);
+        return;
+    }
     ShowWindow(window, SW_SHOWNOACTIVATE);
+    RedrawWindow(window, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     SetForegroundWindow(window);
     HWND current = GetForegroundWindow();
     passiveForeground = current == window ? NULL : current;
     if (current == window) SetFocus(search);
     openingMenu = FALSE;
-    RedrawWindow(window, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
 static void toggle_menu(void)
@@ -2303,8 +2334,7 @@ static void paint_utility(const DRAWITEMSTRUCT *draw)
     BOOL footer = draw->CtlID == OPTIONS;
     BOOL back = draw->CtlID == FOLDER_BACK;
     HWND panel = footer ? window : content;
-    RECT background = footer ? menu_band(SPP_LOGOFF) : client(content);
-    if (!footer) background.top -= program_top_edge();
+    RECT background = footer ? menu_band(SPP_LOGOFF) : program_background(content);
     POINT origin = {0, 0};
     MapWindowPoints(draw->hwndItem, panel, &origin, 1);
     OffsetRect(&background, -origin.x, -origin.y);
@@ -2861,8 +2891,11 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
         if (IsWindowVisible(hwnd)) sync_start_button(TRUE);
         break;
     case WM_SHOWWINDOW:
-        sync_start_button(wParam != 0);
+        if (integrationEnabled) PostMessageW(hwnd, SYNC_START_BUTTON, 0, 0);
         break;
+    case SYNC_START_BUTTON:
+        sync_start_button(IsWindowVisible(hwnd));
+        return 0;
     case WM_ACTIVATE:
         if (LOWORD(wParam) == WA_INACTIVE) {
             if (!openingMenu && !contextMenuOpen && !IsChild(hwnd, (HWND)lParam))
