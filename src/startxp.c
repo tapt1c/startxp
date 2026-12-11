@@ -70,7 +70,7 @@ static HWND systemButtons[ARRAYSIZE(systemLinks)], logoffButton, shutdownButton;
 enum { SEARCH_LINK = 5, RUN_LINK = 6, APPWIZ_LINK = 7 };
 static HICON systemIcons[ARRAYSIZE(systemLinks)];
 static HBITMAP lunaSessionIcons, lunaAvatarFrame;
-static COLORREF placesText, groupColor;
+static COLORREF placesText, groupColor, groupFrameColor;
 static HWND hoveredAction;
 static BOOL showSystemLinks = TRUE, settingsOpen, folderPage, hideUninstallers;
 static WCHAR accountName[257], accountDisplayName[257];
@@ -662,7 +662,8 @@ static void refresh(BOOL fromTop)
     flow.tile = !searching && viewMode != LIST;
     flow.preview = !searching && viewMode == CATEGORY;
     flow.columns = flow.tile ? columns : 1;
-    flow.rowHeight = flow.tile ? iconSize + 39 : 28;
+    flow.rowHeight = flow.preview ? max(32, iconSize) + 45 :
+                     flow.tile ? iconSize + 39 : 28;
 
     WCHAR currentLetter = 0;
     size_t firstResult = entryCount;
@@ -994,15 +995,31 @@ static void paint_entry(HDC dc, int index, RECT rect)
     const Item *item = (size_t)entry->item < count ? &items[entry->item] : NULL;
     const WCHAR *name = item ? item->name : tr(L"Other shortcuts", L"Другие ярлыки");
     if (entry->tile) {
-        int left = (rect.left + rect.right - iconSize) / 2;
+        int center = (rect.left + rect.right) / 2;
+        int iconTop = rect.top + 4;
+        int titleOffset = iconSize + 7;
         int shown = !item ? loosePreviewCount : entry->preview ? item->previewCount : 0;
         const int *icons = item ? item->preview : loosePreview;
+        if (entry->preview) {
+            int side = max(32, iconSize) + 8;
+            RECT frame = {center - side / 2, rect.top + 2, center - side / 2 + side,
+                          rect.top + 2 + side};
+            COLORREF accent = groupFrameColor;
+            if (hovered == index || focused)
+                accent = mix_colors(accent, GetSysColor(COLOR_HIGHLIGHTTEXT), 45);
+            fill_color(dc, &frame, groupColor);
+            COLORREF previous = SetDCBrushColor(dc, accent);
+            FrameRect(dc, &frame, GetStockObject(DC_BRUSH));
+            SetDCBrushColor(dc, previous);
+            iconTop = frame.top + (side - (shown ? 32 : iconSize)) / 2;
+            titleOffset = side + 5;
+        }
         for (int i = 0; i < shown; ++i)
-            ImageList_Draw(smallIcons, icons[i], dc, left + (i % 2) * 16,
-                           rect.top + 4 + (i / 2) * 16, ILD_TRANSPARENT);
+            ImageList_Draw(smallIcons, icons[i], dc, center - (shown == 1 ? 8 : 16) + (i % 2) * 16,
+                           iconTop + (shown < 3 ? 8 : (i / 2) * 16), ILD_TRANSPARENT);
         if (!shown && item)
-            ImageList_Draw(largeIcons, item->icon, dc, left, rect.top + 4, ILD_TRANSPARENT);
-        rect.top += iconSize + 7;
+            ImageList_Draw(largeIcons, item->icon, dc, center - iconSize / 2, iconTop, ILD_TRANSPARENT);
+        rect.top += titleOffset;
         rect.left += 3;
         rect.right -= 3;
         paint_tile_title(dc, name, rect);
@@ -2384,7 +2401,13 @@ static void load_theme(void)
         programRightEdge = sizing.cxRightWidth;
     }
     placesText = panel_text(SPP_PLACESLIST, COLOR_BTNTEXT);
-    groupColor = mix_colors(theme_sample(SPP_PROGLIST, COLOR_WINDOW), GetSysColor(COLOR_HIGHLIGHT), 13);
+    COLORREF programBackground = theme_sample(SPP_PROGLIST, COLOR_WINDOW);
+    groupColor = mix_colors(programBackground, GetSysColor(COLOR_HIGHLIGHT), 13);
+    COLORREF border = GetSysColor(COLOR_HIGHLIGHT);
+    COLORREF themedBorder;
+    if (theme && SUCCEEDED(GetThemeColor(theme, SPP_PROGLIST, 0, TMT_BORDERCOLOR, &themedBorder)))
+        border = themedBorder;
+    groupFrameColor = mix_colors(programBackground, border, 70);
 
     NONCLIENTMETRICSW metrics = {0};
     metrics.cbSize = sizeof(metrics);
