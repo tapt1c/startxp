@@ -688,7 +688,8 @@ static void refresh(BOOL fromTop)
     size_t firstResult = entryCount;
     BOOL looseShortcuts = FALSE;
     for (size_t i = 0; i < count; ++i) {
-        if (!show_item(&items[i]) || !matches(items[i].name, query) || (!searching && !items[i].topLevel)) continue;
+        if (searching ? items[i].pinned : !items[i].topLevel) continue;
+        if (!show_item(&items[i]) || !matches(items[i].name, query)) continue;
         if (!searching && viewMode == CATEGORY && !items[i].folder) {
             looseShortcuts = TRUE;
             continue;
