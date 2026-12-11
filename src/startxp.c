@@ -84,9 +84,10 @@ static BOOL buttonWatchAttempted;
 static HWINEVENTHOOK foregroundHook, nativeShowHook;
 static HWND nativeMenu, passiveForeground;
 static BOOL openingMenu;
-static int nativeMenuChecks;
-static DWORD lastNativeRecovery;
-static BOOL recoveredNative;
+enum { NATIVE_RECOVERY_TIMER = 1, NATIVE_RECOVERY_TICK = 25,
+       NATIVE_HIDE_DELAY = 125, NATIVE_QUIET_TIME = 75, NATIVE_RECOVERY_TIMEOUT = 1000 };
+static DWORD nativeStarted, nativeDismissedAt, nativeQuietSince;
+static BOOL nativeHideRequested, nativeQuiet;
 static HIMAGELIST largeIcons, smallIcons;
 static WCHAR settings[MAX_PATH];
 enum { GRID, LIST, CATEGORY };
@@ -97,7 +98,7 @@ static DWORD pendingWin;
 static UINT taskbarCreated;
 static int menuWidth, menuHeight, tileWidth, iconSize, pinnedHeight, cornerRadius;
 static HTHEME theme, explorerTheme;
-static HICON viewIcons[3];
+static HICON viewIcons[3], backIcon;
 enum { FOLD_GLYPH_SIZE = 11 };
 static WORD foldGlyph[2][FOLD_GLYPH_SIZE];
 static BOOL foldGlyphAvailable[2];
@@ -1236,7 +1237,7 @@ static HWND start_button(HWND taskbar)
     return shellPid == buttonPid && IsWindowVisible(button) ? button : NULL;
 }
 
-static BOOL is_native_start(HWND hwnd);
+static HWND visible_native_start(void);
 
 static BOOL set_explorer_pressed(HWND button, BOOL pressed)
 {
@@ -1261,7 +1262,7 @@ static int watch_explorer_button(const WCHAR *arguments)
     HANDLE event = (HANDLE)(ULONG_PTR)eventValue;
     if (WaitForSingleObject(process, INFINITE) == WAIT_OBJECT_0 &&
         WaitForSingleObject(event, 0) == WAIT_OBJECT_0 &&
-        !is_native_start(FindWindowW(L"DV2ControlHost", NULL))) {
+        !visible_native_start()) {
         HWND button = start_button(FindWindowW(L"Shell_TrayWnd", NULL));
         if (button && !set_explorer_pressed(button, FALSE))
             SendNotifyMessageW(button, BM_SETSTATE, FALSE, 0);
@@ -1308,7 +1309,7 @@ static void sync_start_button(BOOL open)
     HWND button = start_button(FindWindowW(L"Shell_TrayWnd", NULL));
     if (explorerPressedButton && (!open || button != explorerPressedButton)) {
         if (button != explorerPressedButton ||
-            is_native_start(FindWindowW(L"DV2ControlHost", NULL)) ||
+            visible_native_start() ||
             set_explorer_pressed(explorerPressedButton, FALSE)) {
             if (buttonWatchEvent) ResetEvent(buttonWatchEvent);
         } else {
@@ -1403,7 +1404,7 @@ static BOOL is_native_start(HWND hwnd)
 {
     WCHAR name[32];
     if (!hwnd || !GetClassNameW(hwnd, name, ARRAYSIZE(name)) ||
-        lstrcmpW(name, L"DV2ControlHost") || !IsWindowVisible(hwnd))
+        lstrcmpiW(name, L"DV2ControlHost") || !IsWindowVisible(hwnd))
         return FALSE;
     HWND taskbar = FindWindowW(L"Shell_TrayWnd", NULL);
     if (!taskbar) return FALSE;
@@ -1413,27 +1414,92 @@ static BOOL is_native_start(HWND hwnd)
     return shellPid && shellPid == windowPid;
 }
 
-static void replace_native_start(HWND hwnd)
+static HWND visible_native_start(void)
 {
-    if (settingsOpen || !is_native_start(hwnd) || nativeMenu == hwnd) return;
-    if (contextMenuOpen) EndMenu();
-    hide_menu();
-    DWORD now = GetTickCount();
-    if (recoveredNative && now - lastNativeRecovery < 350) return;
-    recoveredNative = TRUE;
-    lastNativeRecovery = now;
-    HWND focus = hwnd;
+    HWND foreground = GetForegroundWindow();
+    if (is_native_start(foreground)) return foreground;
+    for (HWND hwnd = NULL; (hwnd = FindWindowExW(NULL, hwnd, L"DV2ControlHost", NULL));) {
+        if (is_native_start(hwnd)) return hwnd;
+    }
+    return NULL;
+}
+
+static INPUT key_input(DWORD vk, DWORD scan, DWORD flags);
+
+static void cancel_native_start(HWND hwnd)
+{
+    if (!is_native_start(hwnd)) return;
+    PostMessageW(hwnd, WM_CANCELMODE, 0, 0);
+
+    HWND foreground = GetForegroundWindow();
+    if (foreground == hwnd || (foreground && GetAncestor(foreground, GA_ROOTOWNER) == hwnd)) {
+        /* Let Explorer process Escape through its real input queue, including its menu loop. */
+        INPUT escape[] = {
+            key_input(VK_ESCAPE, 0, 0),
+            key_input(VK_ESCAPE, 0, KEYEVENTF_KEYUP)
+        };
+        if (SendInput(ARRAYSIZE(escape), escape, sizeof(INPUT)) == ARRAYSIZE(escape)) return;
+    }
+
     GUITHREADINFO state = {0};
     state.cbSize = sizeof(state);
+    HWND focus = hwnd;
     if (GetGUIThreadInfo(GetWindowThreadProcessId(hwnd, NULL), &state) &&
         (state.hwndFocus == hwnd || IsChild(hwnd, state.hwndFocus)))
         focus = state.hwndFocus;
-    PostMessageW(hwnd, WM_CANCELMODE, 0, 0);
     PostMessageW(focus, WM_KEYDOWN, VK_ESCAPE, 1);
     PostMessageW(focus, WM_KEYUP, VK_ESCAPE, (LPARAM)0xc0000001);
+}
+
+static void replace_native_start(HWND hwnd)
+{
+    if (settingsOpen || !is_native_start(hwnd)) return;
+    if (contextMenuOpen) EndMenu();
+    if (IsWindowVisible(window)) hide_menu();
+    nativeQuiet = FALSE;
+    if (nativeMenu == hwnd) return;
+
+    DWORD now = GetTickCount();
+    if (!nativeMenu) {
+        if (!SetTimer(window, NATIVE_RECOVERY_TIMER, NATIVE_RECOVERY_TICK, NULL)) return;
+        nativeStarted = now;
+    }
     nativeMenu = hwnd;
-    nativeMenuChecks = 0;
-    if (!SetTimer(window, 1, 30, NULL)) nativeMenu = NULL;
+    nativeDismissedAt = now;
+    nativeHideRequested = FALSE;
+    cancel_native_start(hwnd);
+}
+
+static void open_menu(void);
+
+static void update_native_recovery(void)
+{
+    DWORD now = GetTickCount();
+    HWND stock = visible_native_start();
+    if (stock) {
+        nativeQuiet = FALSE;
+        if (now - nativeStarted >= NATIVE_RECOVERY_TIMEOUT) {
+            nativeMenu = NULL;
+            KillTimer(window, NATIVE_RECOVERY_TIMER);
+            return;
+        }
+        if (stock != nativeMenu)
+            replace_native_start(stock);
+        else if (!nativeHideRequested && now - nativeDismissedAt >= NATIVE_HIDE_DELAY) {
+            nativeHideRequested = TRUE;
+            ShowWindowAsync(stock, SW_HIDE);
+        }
+        return;
+    }
+    if (!nativeQuiet) {
+        nativeQuiet = TRUE;
+        nativeQuietSince = now;
+        return;
+    }
+    if (now - nativeQuietSince < NATIVE_QUIET_TIME) return;
+    nativeMenu = NULL;
+    KillTimer(window, NATIVE_RECOVERY_TIMER);
+    open_menu();
 }
 
 static void CALLBACK observe_foreground(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
@@ -1453,13 +1519,10 @@ static void CALLBACK observe_foreground(HWINEVENTHOOK hook, DWORD event, HWND hw
 static void open_menu(void)
 {
     if (contextMenuOpen || nativeMenu || settingsOpen || IsWindowVisible(window)) return;
-    HWND foreground = GetForegroundWindow();
-    if (foregroundHook || nativeShowHook) {
-        HWND stock = is_native_start(foreground) ? foreground : FindWindowW(L"DV2ControlHost", NULL);
-        if (is_native_start(stock)) {
-            replace_native_start(stock);
-            return;
-        }
+    HWND stock = integrationEnabled ? visible_native_start() : NULL;
+    if (stock) {
+        replace_native_start(stock);
+        return;
     }
     HWND taskbar = FindWindowW(L"Shell_TrayWnd", NULL);
     HWND button = start_button(taskbar);
@@ -1625,7 +1688,7 @@ static HWND control(const WCHAR *type, const WCHAR *title, DWORD style, int id)
 
 static LRESULT CALLBACK folder_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
-    if (message == WM_COMMAND || message == WM_NOTIFY)
+    if (message == WM_COMMAND || message == WM_NOTIFY || message == WM_DRAWITEM)
         return SendMessageW(window, message, wParam, lParam);
     if (message == WM_ERASEBKGND) return 1;
     if (message == WM_PAINT) {
@@ -1715,6 +1778,25 @@ static void start_folder_slide(int from, int to, BOOL closes)
     update_folder_slide();
 }
 
+static void folder_tile_label(HDC dc, const WCHAR *name, int maxWidth, WCHAR output[MAX_PATH])
+{
+    lstrcpynW(output, name, MAX_PATH);
+    int length = lstrlenW(output), fit;
+    SIZE measured;
+    if (!dc || !GetTextExtentExPointW(dc, output, length, maxWidth, &fit, NULL, &measured) ||
+        fit >= length)
+        return;
+
+    SIZE dots;
+    if (!GetTextExtentPoint32W(dc, L"...", 3, &dots) ||
+        !GetTextExtentExPointW(dc, output, length, max(0, maxWidth - dots.cx), &fit, NULL, &measured))
+        return;
+    fit = min(fit, MAX_PATH - 4);
+    if (fit && output[fit - 1] >= 0xd800 && output[fit - 1] <= 0xdbff) --fit;
+    while (fit && output[fit - 1] == L' ') --fit;
+    lstrcpyW(output + fit, L"...");
+}
+
 static void show_folder(int index)
 {
     if (index >= 0) {
@@ -1730,6 +1812,17 @@ static void show_folder(int index)
     }
     const WCHAR *name = wcsrchr(openFolder, L'\\');
     lstrcpyW(folderCaption, looseFolder ? L"Other shortcuts" : name ? name + 1 : openFolder);
+    KillTimer(window, FOLDER_SLIDE_TIMER);
+    folderSlideWidth = 0;
+    if (folderPage) ShowScrollBar(content, SB_VERT, FALSE);
+    RECT rect = client(content);
+    int width = folderPage ? rect.right : min(442, max(1, rect.right - 28));
+    int usableWidth = max(1, width - 28 - GetSystemMetrics(SM_CXVSCROLL));
+    int columns = max(1, usableWidth / max(tileWidth, 76));
+    int columnWidth = max(1, usableWidth / columns);
+    ListView_SetIconSpacing(folderList, columnWidth, iconSize + 42);
+    HDC labels = GetDC(folderList);
+    HFONT previousFont = labels ? SelectObject(labels, menuFont) : NULL;
     SendMessageW(folderList, WM_SETREDRAW, FALSE, 0);
     ListView_DeleteAllItems(folderList);
     for (size_t i = 0; i < count; ++i) {
@@ -1739,21 +1832,20 @@ static void show_folder(int index)
         LVITEMW row = {0};
         row.mask = LVIF_TEXT | LVIF_IMAGE | LVIF_PARAM;
         row.iItem = ListView_GetItemCount(folderList);
-        row.pszText = item->name;
+        WCHAR label[MAX_PATH];
+        folder_tile_label(labels, item->name, max(1, columnWidth - 14), label);
+        row.pszText = label;
         row.iImage = item->icon;
         row.lParam = (LPARAM)i;
         ListView_InsertItem(folderList, &row);
     }
+    if (labels) {
+        if (previousFont) SelectObject(labels, previousFont);
+        ReleaseDC(folderList, labels);
+    }
     folderEmpty = ListView_GetItemCount(folderList) == 0;
     if (!folderEmpty)
         ListView_SetItemState(folderList, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-    KillTimer(window, FOLDER_SLIDE_TIMER);
-    folderSlideWidth = 0;
-    if (folderPage) ShowScrollBar(content, SB_VERT, FALSE);
-    RECT rect = client(content);
-    int usableWidth = max(1, rect.right - 28);
-    int width = min(442, usableWidth);
-    int columns = max(1, (width - 26) / max(tileWidth, 76));
     int rows = max(1, (ListView_GetItemCount(folderList) + columns - 1) / columns);
     int height = min(max(1, rect.bottom - 24), 61 + min(4, rows) * (iconSize + 42));
     BOOL hasParent = name && !looseFolder;
@@ -1770,7 +1862,7 @@ static void show_folder(int index)
     SetWindowPos(folderCard, HWND_TOP, x, y, width, height, SWP_NOACTIVATE | SWP_NOREDRAW);
     MoveWindow(folderClose, width - 58, 7, 48, 24, TRUE);
     MoveWindow(folderBack, 12, folderPage ? 7 : height - 29, 72, 22, TRUE);
-    SetWindowTextW(folderBack, folderPage ? L"< Back" : L"Back");
+
     ShowWindow(folderClose, folderPage ? SW_HIDE : SW_SHOWNA);
     ShowWindow(folderBack, folderPage || hasParent ? SW_SHOWNA : SW_HIDE);
     int listTop = folderPage ? PAGE_LIST_TOP : CARD_LIST_TOP;
@@ -2125,13 +2217,18 @@ static void load_view_icons(void)
                                   window, NULL, GetModuleHandleW(NULL), NULL);
     if (!toolbar) return;
     SendMessageW(toolbar, TB_BUTTONSTRUCTSIZE, sizeof(TBBUTTON), 0);
-    if (SendMessageW(toolbar, TB_LOADIMAGES, IDB_VIEW_SMALL_COLOR, (LPARAM)HINST_COMMCTRL) >= 0) {
+    LRESULT viewBase = SendMessageW(toolbar, TB_LOADIMAGES, IDB_VIEW_SMALL_COLOR, (LPARAM)HINST_COMMCTRL);
+    if (viewBase >= 0) {
         HIMAGELIST icons = (HIMAGELIST)SendMessageW(toolbar, TB_GETIMAGELIST, 0, 0);
         const int indexes[] = {VIEW_LARGEICONS, VIEW_LIST, VIEW_VIEWMENU};
         if (icons)
             for (size_t i = 0; i < ARRAYSIZE(indexes); ++i)
-                viewIcons[i] = ImageList_GetIcon(icons, indexes[i], ILD_TRANSPARENT);
+                viewIcons[i] = ImageList_GetIcon(icons, (int)viewBase + indexes[i], ILD_TRANSPARENT);
     }
+    LRESULT historyBase = SendMessageW(toolbar, TB_LOADIMAGES, IDB_HIST_SMALL_COLOR, (LPARAM)HINST_COMMCTRL);
+    HIMAGELIST history = (HIMAGELIST)SendMessageW(toolbar, TB_GETIMAGELIST, 0, 0);
+    if (history && historyBase >= 0)
+        backIcon = ImageList_GetIcon(history, (int)historyBase + HIST_BACK, ILD_TRANSPARENT);
     DestroyWindow(toolbar);
 }
 
@@ -2204,6 +2301,7 @@ static void paint_utility(const DRAWITEMSTRUCT *draw)
     HDC dc = draw->hDC;
     RECT bounds = draw->rcItem;
     BOOL footer = draw->CtlID == OPTIONS;
+    BOOL back = draw->CtlID == FOLDER_BACK;
     HWND panel = footer ? window : content;
     RECT background = footer ? menu_band(SPP_LOGOFF) : client(content);
     if (!footer) background.top -= program_top_edge();
@@ -2211,25 +2309,26 @@ static void paint_utility(const DRAWITEMSTRUCT *draw)
     MapWindowPoints(draw->hwndItem, panel, &origin, 1);
     OffsetRect(&background, -origin.x, -origin.y);
     int part = footer ? SPP_LOGOFF : SPP_PROGLIST;
-    draw_panel(dc, background, part, footer ? COLOR_BTNFACE : COLOR_WINDOW);
+    if (back) FillRect(dc, &bounds, GetSysColorBrush(COLOR_WINDOW));
+    else draw_panel(dc, background, part, footer ? COLOR_BTNFACE : COLOR_WINDOW);
 
     BOOL hot = hoveredAction == draw->hwndItem;
     BOOL fold = draw->CtlID == PINS_TOGGLE;
     unsigned glyph = pinsExpanded ? 1 : 0;
-    HICON icon = fold ? NULL : footer ? systemIcons[2] : viewIcons[viewMode];
+    HICON icon = fold ? NULL : back ? backIcon : footer ? systemIcons[2] : viewIcons[viewMode];
     int iconWidth = icon ? 16 : fold && foldGlyphAvailable[glyph] ? FOLD_GLYPH_SIZE : 0;
     int gap = iconWidth ? (footer ? 4 : 5) : 0;
     WCHAR label[64];
     GetWindowTextW(draw->hwndItem, label, ARRAYSIZE(label));
     HFONT previous = SelectObject(dc, menuFont);
-    COLORREF color = panel_text(part, footer ? COLOR_BTNTEXT : COLOR_WINDOWTEXT);
+    COLORREF color = back ? GetSysColor(COLOR_WINDOWTEXT) : panel_text(part, footer ? COLOR_BTNTEXT : COLOR_WINDOWTEXT);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, color);
 
     SIZE size = {0};
     GetTextExtentPoint32W(dc, label, lstrlenW(label), &size);
     int left = bounds.left + 5;
-    if (!footer) left = max(left, bounds.right - 5 - size.cx - iconWidth - gap);
+    if (!footer && !back) left = max(left, bounds.right - 5 - size.cx - iconWidth - gap);
     RECT text = bounds;
     text.left = left + (fold ? 0 : iconWidth + gap);
     text.right -= footer ? 3 : 5;
@@ -2680,7 +2779,8 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
         folderCard = CreateWindowExW(WS_EX_CONTROLPARENT, L"StartXP.Folder", NULL,
                                     WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, 0, 0, 0, 0,
                                     content, NULL, GetModuleHandleW(NULL), NULL);
-        folderBack = control(L"BUTTON", L"Back", WS_TABSTOP, FOLDER_BACK);
+        folderBack = control(L"BUTTON", L"Back", WS_TABSTOP | BS_OWNERDRAW, FOLDER_BACK);
+        SetWindowSubclass(folderBack, action_hover, 1, 1);
         folderClose = control(L"BUTTON", L"Close", WS_TABSTOP, FOLDER_CLOSE);
         folderList = control(WC_LISTVIEWW, L"", WS_TABSTOP | LVS_ICON | LVS_SINGLESEL |
                              LVS_AUTOARRANGE | LVS_SHAREIMAGELISTS | LVS_NOLABELWRAP, 0);
@@ -2691,7 +2791,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
         ListView_SetImageList(folderList, largeIcons, LVSIL_NORMAL);
         ListView_SetIconSpacing(folderList, max(tileWidth, 76), iconSize + 42);
         ListView_SetExtendedListViewStyle(folderList, LVS_EX_DOUBLEBUFFER | LVS_EX_ONECLICKACTIVATE |
-                                                     LVS_EX_UNDERLINEHOT);
+                                                     LVS_EX_UNDERLINEHOT | LVS_EX_INFOTIP);
         DWORD length = ARRAYSIZE(accountName);
         if (!GetUserNameW(accountName, &length)) lstrcpyW(accountName, L"StartXP");
         lstrcpyW(accountDisplayName, accountName);
@@ -2790,14 +2890,8 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
             update_folder_slide();
             return 0;
         }
-        if (wParam == 1) {
-            if (is_native_start(nativeMenu)) {
-                if (++nativeMenuChecks < 5) return 0;
-            }
-            BOOL closed = !is_native_start(nativeMenu);
-            nativeMenu = NULL;
-            KillTimer(hwnd, 1);
-            if (closed) open_menu();
+        if (wParam == NATIVE_RECOVERY_TIMER) {
+            if (nativeMenu) update_native_recovery();
             return 0;
         }
         break;
@@ -2812,7 +2906,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
         toggle_menu();
         return 0;
     case WM_DRAWITEM:
-        if (wParam == PINS_TOGGLE || wParam == VIEW || wParam == OPTIONS) {
+        if (wParam == PINS_TOGGLE || wParam == VIEW || wParam == OPTIONS || wParam == FOLDER_BACK) {
             paint_utility((const DRAWITEMSTRUCT *)lParam);
             return TRUE;
         }
@@ -2850,21 +2944,30 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
         return 0;
     case WM_NOTIFY: {
         const NMHDR *notification = (const NMHDR *)lParam;
-        if (notification->hwndFrom == folderList && notification->code == LVN_ITEMACTIVATE)
-            activate_folder_item(((const NMITEMACTIVATE *)lParam)->iItem);
+        if (notification->hwndFrom == folderList) {
+            if (notification->code == LVN_ITEMACTIVATE)
+                activate_folder_item(((const NMITEMACTIVATE *)lParam)->iItem);
+            if (notification->code == LVN_GETINFOTIPW) {
+                NMLVGETINFOTIPW *tip = (NMLVGETINFOTIPW *)lParam;
+                int index = folder_item_index(tip->iItem);
+                if (index >= 0 && tip->pszText && tip->cchTextMax > 0)
+                    lstrcpynW(tip->pszText, items[index].name, tip->cchTextMax);
+            }
+        }
         return 0;
     }
     case WM_DESTROY:
         stop_shortcut_drag_image();
         sync_start_button(FALSE);
         if (buttonWatchEvent) CloseHandle(buttonWatchEvent);
-        KillTimer(hwnd, 1);
+        KillTimer(hwnd, NATIVE_RECOVERY_TIMER);
         KillTimer(hwnd, FOLDER_SLIDE_TIMER);
         if (foregroundHook) UnhookWinEvent(foregroundHook);
         if (nativeShowHook) UnhookWinEvent(nativeShowHook);
         if (accountPicture) DeleteObject(accountPicture);
         if (lunaSessionIcons) DeleteObject(lunaSessionIcons);
         if (lunaAvatarFrame) DeleteObject(lunaAvatarFrame);
+        if (backIcon) DestroyIcon(backIcon);
         for (size_t i = 0; i < ARRAYSIZE(viewIcons); ++i)
             if (viewIcons[i]) DestroyIcon(viewIcons[i]);
         for (size_t i = 0; i < ARRAYSIZE(systemIcons); ++i)
@@ -2971,8 +3074,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
         nativeShowHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW,
                                          NULL, observe_foreground, 0, 0,
                                          WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-        HWND stock = FindWindowW(L"DV2ControlHost", NULL);
-        if (startup && is_native_start(stock)) replace_native_start(stock);
+        HWND stock = startup ? visible_native_start() : NULL;
+        if (stock) replace_native_start(stock);
         if ((!keyboard || !mouse) && !startup)
             MessageBoxW(hwnd, L"Some Start inputs could not be hooked. Use Ctrl+Shift+Space.",
                         L"StartXP", MB_ICONWARNING);
