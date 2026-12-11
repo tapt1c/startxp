@@ -48,6 +48,11 @@ static const SystemLink systemLinks[] = {
     {L"Run...", L"Выполнить…", 0, L"FileRun"},
     {L"Add or Remove Programs", L"Установка и удаление программ", 0, NULL}
 };
+enum { ALL_SYSTEM_LINKS = (1u << ARRAYSIZE(systemLinks)) - 1 };
+static unsigned enabledSystemLinks = ALL_SYSTEM_LINKS;
+static BOOL refreshAccountOnOpen;
+static void refresh_account(void);
+
 #define REPLAY_MARK ((ULONG_PTR)0x53545850)
 
 typedef struct {
@@ -705,14 +710,22 @@ static int program_top_edge(void)
     return theme && IsThemePartDefined(theme, SPP_PROGLIST, 0) ? 3 : 0;
 }
 
+static BOOL sidebar_visible(void)
+{
+    return showSystemLinks && enabledSystemLinks;
+}
+
 static void layout(void)
 {
     RECT rect = client(window);
     int width = rect.right, height = rect.bottom;
     int contentTop = accountHeight + SEARCH_BAR_HEIGHT;
-    int contentLeft = showSystemLinks ? sidebarWidth + programLeftEdge : theme ? 0 : CLASSIC_EDGE;
+    int contentLeft = sidebar_visible() ? sidebarWidth + programLeftEdge : theme ? 0 : CLASSIC_EDGE;
     int available = height - contentTop - FOOTER_HEIGHT - 20;
-    int linkStep = max(17, min(29, available / (int)ARRAYSIZE(systemButtons)));
+    int visibleLinks = 0;
+    for (size_t i = 0; i < ARRAYSIZE(systemButtons); ++i)
+        if (enabledSystemLinks & (1u << i)) ++visibleLinks;
+    int linkStep = max(17, min(29, available / max(1, visibleLinks)));
     int linkGap = linkStep >= 26 ? 10 : 4;
     int searchLeft = systemIcons[SEARCH_LINK] ? 43 : 15;
     MoveWindow(search, searchLeft, accountHeight + 12, max(1, width - searchLeft - 15), 22, TRUE);
@@ -720,11 +733,18 @@ static void layout(void)
     MoveWindow(content, contentLeft, programTop, max(1, width - contentLeft - programRightEdge),
                max(1, height - programTop - FOOTER_HEIGHT - PROGRAM_BOTTOM), TRUE);
     int linkLeft = max(8, programLeftEdge + 4);
+    int row = 0;
+    BOOL showGap = (enabledSystemLinks & 3u) && (enabledSystemLinks & ~3u);
     for (size_t i = 0; i < ARRAYSIZE(systemButtons); ++i) {
         HWND button = systemButtons[i];
-        MoveWindow(button, linkLeft, contentTop + 10 + (int)i * linkStep + (i >= 2 ? linkGap : 0),
-                   sidebarWidth - linkLeft - 8, linkStep - 1, TRUE);
-        ShowWindow(button, showSystemLinks ? SW_SHOWNA : SW_HIDE);
+        BOOL visible = showSystemLinks && (enabledSystemLinks & (1u << i));
+        if (visible) {
+            MoveWindow(button, linkLeft, contentTop + 10 + row * linkStep +
+                       (i >= 2 && showGap ? linkGap : 0),
+                       sidebarWidth - linkLeft - 8, linkStep - 1, TRUE);
+            ++row;
+        }
+        ShowWindow(button, visible ? SW_SHOWNA : SW_HIDE);
     }
     MoveWindow(options, 13, height - 35, 89, 26, TRUE);
     MoveWindow(logoffButton, width - 99, height - 35, 38, 26, TRUE);
@@ -806,7 +826,7 @@ static void paint_outer_edge(HDC dc, RECT pane, BOOL left)
 
 static void paint_program_frame(HDC dc, RECT programs)
 {
-    if (showSystemLinks) {
+    if (sidebar_visible()) {
         RECT divider = {programs.left, programs.top + program_top_edge(),
                         programs.left + programLeftEdge, programs.bottom - PROGRAM_BOTTOM};
         int saved = SaveDC(dc);
@@ -834,7 +854,7 @@ static void paint_program_separator(HDC dc, RECT band)
     if (!saved) return;
     IntersectClipRect(dc, band.left + programLeftEdge, band.top, band.right - programRightEdge,
                       band.top + height);
-    int join = showSystemLinks ? sidebarWidth : (band.left + band.right) / 2;
+    int join = sidebar_visible() ? sidebarWidth : (band.left + band.right) / 2;
     RECT left = {band.left, band.top, join, band.bottom};
     RECT right = {join, band.top, band.right, band.bottom};
     /* Luna's accent runs toward the join in ProgList and away from it in PlacesList. */
@@ -1039,7 +1059,7 @@ static void paint_entry(HDC dc, int index, RECT rect)
 static RECT program_background(HWND hwnd)
 {
     RECT background = client(hwnd);
-    if (showSystemLinks) background.left -= programLeftEdge;
+    if (sidebar_visible()) background.left -= programLeftEdge;
     background.top -= program_top_edge();
     return background;
 }
@@ -1500,6 +1520,7 @@ static void open_menu(void)
         if (anchor.top < work.top || anchor.right <= work.left || anchor.left >= work.right)
             y = max(work.top, min(anchor.top, work.bottom - height));
     }
+    if (refreshAccountOnOpen) refresh_account();
     openingMenu = TRUE;
     SetWindowPos(window, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
     if (GetWindowTextLengthW(search)) SetWindowTextW(search, L"");
@@ -2015,19 +2036,22 @@ static LPITEMIDLIST system_folder(int index)
     return folder;
 }
 
+static BOOL open_control_panel(const WCHAR *applet)
+{
+    WCHAR path[MAX_PATH];
+    UINT length = GetSystemDirectoryW(path, ARRAYSIZE(path));
+    if (!length || length + ARRAYSIZE(L"\\control.exe") > ARRAYSIZE(path)) return FALSE;
+    lstrcatW(path, L"\\control.exe");
+    return (INT_PTR)ShellExecuteW(NULL, L"open", path, applet, NULL, SW_SHOWNORMAL) > 32;
+}
+
 static void open_system_link(int index)
 {
     const SystemLink *link = &systemLinks[index];
     hide_menu();
     BOOL opened = FALSE;
     if (index == APPWIZ_LINK) {
-        WCHAR controlPath[MAX_PATH];
-        UINT length = GetSystemDirectoryW(controlPath, ARRAYSIZE(controlPath));
-        if (length && length + ARRAYSIZE(L"\\control.exe") <= ARRAYSIZE(controlPath)) {
-            lstrcatW(controlPath, L"\\control.exe");
-            opened = (INT_PTR)ShellExecuteW(NULL, L"open", controlPath, L"appwiz.cpl",
-                                            NULL, SW_SHOWNORMAL) > 32;
-        }
+        opened = open_control_panel(L"appwiz.cpl");
     } else if (link->method) {
         opened = SUCCEEDED(shell_dialog(link->method));
     } else {
@@ -2511,11 +2535,25 @@ static BOOL set_startup(BOOL enabled)
     return error == ERROR_SUCCESS;
 }
 
+static void update_sidebar_checkboxes(HWND dialog)
+{
+    BOOL sidebar = IsDlgButtonChecked(dialog, IDC_SHOW_LINKS) == BST_CHECKED;
+    for (size_t i = 0; i < ARRAYSIZE(systemLinks); ++i)
+        EnableWindow(GetDlgItem(dialog, IDC_LINK_FIRST + (int)i), sidebar);
+}
+
 static INT_PTR CALLBACK layout_dialog(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam)
 {
     (void)lParam;
     switch (message) {
     case WM_INITDIALOG:
+        SendDlgItemMessageW(dialog, IDC_SETTINGS_ICON, STM_SETICON,
+                            (WPARAM)LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDI_STARTXP)), 0);
+        for (size_t i = 0; i < ARRAYSIZE(systemLinks); ++i) {
+            int id = IDC_LINK_FIRST + (int)i;
+            SetDlgItemTextW(dialog, id, tr(systemLinks[i].label, systemLinks[i].russianLabel));
+            CheckDlgButton(dialog, id, enabledSystemLinks & (1u << i) ? BST_CHECKED : BST_UNCHECKED);
+        }
         CheckDlgButton(dialog, IDC_HIDE_UNINSTALLERS, hideUninstallers ? BST_CHECKED : BST_UNCHECKED);
         for (size_t i = 0; i < ARRAYSIZE(settingsFields); ++i) {
             NumberSetting *field = &settingsFields[i];
@@ -2527,11 +2565,15 @@ static INT_PTR CALLBACK layout_dialog(HWND dialog, UINT message, WPARAM wParam, 
         SendDlgItemMessageW(dialog, IDC_VIEW_MODE, CB_ADDSTRING, 0, (LPARAM)tr(L"Category", L"Категории"));
         SendDlgItemMessageW(dialog, IDC_VIEW_MODE, CB_SETCURSEL, viewMode, 0);
         CheckDlgButton(dialog, IDC_SHOW_LINKS, showSystemLinks ? BST_CHECKED : BST_UNCHECKED);
+        update_sidebar_checkboxes(dialog);
         CheckDlgButton(dialog, IDC_FOLDER_PAGE, folderPage ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(dialog, IDC_START_WITH_WINDOWS, startup_enabled() ? BST_CHECKED : BST_UNCHECKED);
         return TRUE;
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
+        case IDC_SHOW_LINKS:
+            update_sidebar_checkboxes(dialog);
+            return TRUE;
         case IDC_ABOUT: {
             const WCHAR *description = tr(
                 L"Idea by Daniel Myslivets\nAn improved Start menu",
@@ -2584,6 +2626,14 @@ static INT_PTR CALLBACK layout_dialog(HWND dialog, UINT message, WPARAM wParam, 
             int selectedMode = (int)SendDlgItemMessageW(dialog, IDC_VIEW_MODE, CB_GETCURSEL, 0, 0);
             if (selectedMode >= GRID && selectedMode <= CATEGORY) viewMode = selectedMode;
             showSystemLinks = IsDlgButtonChecked(dialog, IDC_SHOW_LINKS) == BST_CHECKED;
+            enabledSystemLinks = 0;
+            for (size_t i = 0; i < ARRAYSIZE(systemLinks); ++i)
+                if (IsDlgButtonChecked(dialog, IDC_LINK_FIRST + (int)i) == BST_CHECKED)
+                    enabledSystemLinks |= 1u << i;
+            WCHAR linkMask[16];
+            wsprintfW(linkMask, L"%u", enabledSystemLinks);
+            if (!WritePrivateProfileStringW(L"Layout", L"EnabledSystemLinks", linkMask, settings))
+                saved = FALSE;
             hideUninstallers = IsDlgButtonChecked(dialog, IDC_HIDE_UNINSTALLERS) == BST_CHECKED;
             if (!WritePrivateProfileStringW(L"Layout", L"HideUninstallers",
                                             hideUninstallers ? L"1" : L"0", settings))
@@ -2676,8 +2726,12 @@ static HBITMAP load_account_picture(void)
     return NULL;
 }
 
-static void load_user_assets(void)
+static void refresh_account(void)
 {
+    WCHAR currentName[ARRAYSIZE(accountName)];
+    DWORD length = ARRAYSIZE(currentName);
+    if (GetUserNameW(currentName, &length)) lstrcpyW(accountName, currentName);
+    lstrcpyW(accountDisplayName, accountName);
     USER_INFO_10 *userInfo = NULL;
     if (NetUserGetInfo(NULL, accountName, 10, (LPBYTE *)&userInfo) == NERR_Success && userInfo) {
         if (userInfo->usri10_full_name && userInfo->usri10_full_name[0] &&
@@ -2685,10 +2739,54 @@ static void load_user_assets(void)
             lstrcpynW(accountDisplayName, userInfo->usri10_full_name, ARRAYSIZE(accountDisplayName));
         NetApiBufferFree(userInfo);
     }
-    accountPicture = load_account_picture();
+    HBITMAP picture = load_account_picture();
+    if (picture) {
+        if (accountPicture) DeleteObject(accountPicture);
+        accountPicture = picture;
+    }
+}
+
+static void load_user_assets(void)
+{
+    refresh_account();
     load_system_icons();
     layout();
     InvalidateRect(window, NULL, FALSE);
+}
+
+static BOOL account_context_menu(LPARAM position)
+{
+    POINT point = {GET_X_LPARAM(position), GET_Y_LPARAM(position)};
+    if (point.x == -1 && point.y == -1) return FALSE;
+    POINT hit = point;
+    ScreenToClient(window, &hit);
+    int top = (accountHeight - ACCOUNT_FRAME_SIZE) / 2;
+    RECT avatar = {0, top, ACCOUNT_FRAME_SIZE, top + ACCOUNT_FRAME_SIZE};
+    if (!PtInRect(&avatar, hit)) return FALSE;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return TRUE;
+    AppendMenuW(menu, MF_STRING, 1, tr(L"Change account picture", L"Изменить изображение"));
+    AppendMenuW(menu, MF_STRING, 2, tr(L"Change account name", L"Изменить имя учётной записи"));
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, 3, tr(L"Open user folder", L"Открыть папку пользователя"));
+    int choice = popup(menu, point);
+    if (!choice) return TRUE;
+
+    hide_menu();
+    BOOL opened = FALSE;
+    if (choice == 3) {
+        WCHAR path[MAX_PATH];
+        if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_PROFILE, NULL, SHGFP_TYPE_CURRENT, path)))
+            opened = (INT_PTR)ShellExecuteW(NULL, L"open", path, NULL, NULL, SW_SHOWNORMAL) > 32;
+    } else {
+        opened = open_control_panel(L"nusrmgr.cpl");
+        if (opened) refreshAccountOnOpen = TRUE;
+    }
+    if (!opened)
+        MessageBoxW(NULL, tr(L"Windows could not open the selected item.",
+                             L"Не удалось открыть выбранный элемент Windows."),
+                    L"StartXP", MB_ICONERROR);
+    return TRUE;
 }
 
 static void paint_account(HDC dc, int width)
@@ -2867,9 +2965,9 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
         RECT searchBar = {0, accountHeight, rect.right, accountHeight + SEARCH_BAR_HEIGHT};
         RECT footer = menu_band(SPP_LOGOFF);
         draw_panel(dc, searchBar, SPP_PLACESLIST, COLOR_BTNFACE);
-        RECT programs = {showSystemLinks ? sidebarWidth : 0, searchBar.bottom,
+        RECT programs = {sidebar_visible() ? sidebarWidth : 0, searchBar.bottom,
                          rect.right, footer.top};
-        if (showSystemLinks) {
+        if (sidebar_visible()) {
             RECT sidebar = menu_band(SPP_PLACESLIST);
             RECT visible = {sidebar.left, sidebar.top, sidebarWidth, sidebar.bottom};
             int saved = SaveDC(dc);
@@ -2880,13 +2978,20 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
             } else {
                 FillRect(dc, &visible, GetSysColorBrush(COLOR_BTNFACE));
             }
-            RECT rule = {max(15, programLeftEdge + 8), sidebar.top + 73,
-                         sidebarWidth - 15, sidebar.top + 74};
-            FillRect(dc, &rule, GetSysColorBrush(COLOR_3DSHADOW));
+            if ((enabledSystemLinks & 3u) && (enabledSystemLinks & ~3u)) {
+                HWND last = systemButtons[enabledSystemLinks & 2u ? 1 : 0];
+                RECT row;
+                if (GetWindowRect(last, &row)) {
+                    MapWindowPoints(NULL, hwnd, (POINT *)&row, 2);
+                    int ruleY = row.bottom + (row.bottom - row.top >= 25 ? 4 : 1);
+                    RECT rule = {max(15, programLeftEdge + 8), ruleY, sidebarWidth - 15, ruleY + 1};
+                    FillRect(dc, &rule, GetSysColorBrush(COLOR_3DSHADOW));
+                }
+            }
         }
         paint_program_frame(dc, programs);
-        RECT leftPane = {0, searchBar.top, showSystemLinks ? sidebarWidth : searchBar.right,
-                         showSystemLinks ? programs.bottom : searchBar.bottom};
+        RECT leftPane = {0, searchBar.top, sidebar_visible() ? sidebarWidth : searchBar.right,
+                         sidebar_visible() ? programs.bottom : searchBar.bottom};
         if (theme) paint_outer_edge(dc, leftPane, TRUE);
         paint_program_separator(dc, searchBar);
         paint_program_separator(dc, (RECT){0, programs.top, programs.right, programs.bottom});
@@ -2917,6 +3022,9 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
             return 0;
         }
         passiveForeground = NULL;
+        break;
+    case WM_CONTEXTMENU:
+        if ((HWND)wParam == hwnd && account_context_menu(lParam)) return 0;
         break;
     case WM_MOUSEWHEEL:
         scroll_wheel(wParam);
@@ -3058,6 +3166,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
     tileWidth = setting(L"TileWidth", 88, 64, 160);
     cornerRadius = setting(L"Radius", 5, 0, 20);
     showSystemLinks = setting(L"SystemLinks", 1, 0, 1) != 0;
+    enabledSystemLinks = (unsigned)setting(L"EnabledSystemLinks", ALL_SYSTEM_LINKS,
+                                           0, ALL_SYSTEM_LINKS);
     hideUninstallers = setting(L"HideUninstallers", 0, 0, 1) != 0;
     folderPage = setting(L"FolderPage", 0, 0, 1) != 0;
     pinnedHeight = setting(L"PinnedHeight", 0, 0, 190);

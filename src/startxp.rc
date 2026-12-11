@@ -5,60 +5,86 @@
 #include "resource.h"
 IDI_STARTXP ICON "startxp.ico"
 
-IDD_LAYOUT DIALOGEX 0, 0, 258, 240
-STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+IDD_LAYOUT DIALOGEX 0, 0, 354, 224
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_CENTER
 CAPTION "StartXP Settings"
 FONT 8, "Tahoma"
 BEGIN
-    LTEXT           "Menu &width (px):", -1, 12, 14, 105, 10
-    EDITTEXT        IDC_MENU_WIDTH, 124, 11, 42, 14, ES_NUMBER | WS_TABSTOP
-    LTEXT           "Menu &height (px):", -1, 12, 32, 105, 10
-    EDITTEXT        IDC_MENU_HEIGHT, 124, 29, 42, 14, ES_NUMBER | WS_TABSTOP
-    LTEXT           "&Tile width (px):", -1, 12, 50, 105, 10
-    EDITTEXT        IDC_TILE_WIDTH, 124, 47, 42, 14, ES_NUMBER | WS_TABSTOP
-    LTEXT           "&Icon size (px):", -1, 12, 68, 105, 10
-    EDITTEXT        IDC_ICON_SIZE, 124, 65, 42, 14, ES_NUMBER | WS_TABSTOP
-    LTEXT           "&Corner radius (px):", -1, 12, 86, 105, 10
-    EDITTEXT        IDC_RADIUS, 124, 83, 42, 14, ES_NUMBER | WS_TABSTOP
-    LTEXT           "Minimum &pinned height (px):", -1, 12, 104, 107, 10
-    EDITTEXT        IDC_PIN_HEIGHT, 124, 101, 42, 14, ES_NUMBER | WS_TABSTOP
-    LTEXT           "Program &view:", -1, 12, 122, 105, 10
-    COMBOBOX        IDC_VIEW_MODE, 124, 119, 93, 58, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    CONTROL         "Show &system shortcuts on the left", IDC_SHOW_LINKS, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 143, 180, 12
-    CONTROL         "Open folders in a &separate page", IDC_FOLDER_PAGE, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 159, 180, 12
-    CONTROL         "Start with &Windows", IDC_START_WITH_WINDOWS, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 175, 180, 12
-    CONTROL         "&Hide uninstaller shortcuts", IDC_HIDE_UNINSTALLERS, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 191, 226, 12
-    PUSHBUTTON      "&About", IDC_ABOUT, 12, 215, 62, 15
-    PUSHBUTTON      "E&xit StartXP", IDC_EXIT_STARTXP, 80, 215, 62, 15
-    DEFPUSHBUTTON   "OK", IDOK, 144, 215, 47, 15
-    PUSHBUTTON      "Cancel", IDCANCEL, 195, 215, 51, 15
+    CONTROL         "", IDC_SETTINGS_ICON, "Static", SS_ICON, 12, 10, 22, 21
+    LTEXT           "StartXP", -1, 44, 13, 289, 10
+    GROUPBOX        "Appearance", -1, 12, 36, 166, 112
+    GROUPBOX        "Behavior", -1, 12, 153, 166, 41
+    GROUPBOX        "Left menu", -1, 186, 36, 156, 158
+    LTEXT           "Menu &width (px):", -1, 20, 50, 108, 10
+    EDITTEXT        IDC_MENU_WIDTH, 131, 48, 35, 12, ES_NUMBER | WS_TABSTOP
+    LTEXT           "Menu &height (px):", -1, 20, 63, 108, 10
+    EDITTEXT        IDC_MENU_HEIGHT, 131, 61, 35, 12, ES_NUMBER | WS_TABSTOP
+    LTEXT           "&Tile width (px):", -1, 20, 76, 108, 10
+    EDITTEXT        IDC_TILE_WIDTH, 131, 74, 35, 12, ES_NUMBER | WS_TABSTOP
+    LTEXT           "&Icon size (px):", -1, 20, 89, 108, 10
+    EDITTEXT        IDC_ICON_SIZE, 131, 87, 35, 12, ES_NUMBER | WS_TABSTOP
+    LTEXT           "&Corner radius (px):", -1, 20, 102, 108, 10
+    EDITTEXT        IDC_RADIUS, 131, 100, 35, 12, ES_NUMBER | WS_TABSTOP
+    LTEXT           "Minimum &pinned height (px):", -1, 20, 115, 108, 10
+    EDITTEXT        IDC_PIN_HEIGHT, 131, 113, 35, 12, ES_NUMBER | WS_TABSTOP
+    LTEXT           "Program &view:", -1, 20, 128, 69, 10
+    COMBOBOX        IDC_VIEW_MODE, 93, 125, 73, 58, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    CONTROL         "Open folders in a &separate page", IDC_FOLDER_PAGE, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 20, 162, 155, 10
+    CONTROL         "&Hide uninstaller shortcuts", IDC_HIDE_UNINSTALLERS, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 20, 172, 155, 10
+    CONTROL         "Start with &Windows", IDC_START_WITH_WINDOWS, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 20, 182, 155, 10
+    CONTROL         "Show &left menu", IDC_SHOW_LINKS, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 193, 50, 144, 10
+    CONTROL         "", 230, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 200, 67, 135, 11
+    CONTROL         "", 231, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 200, 81, 135, 11
+    CONTROL         "", 232, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 200, 95, 135, 11
+    CONTROL         "", 233, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 200, 109, 135, 11
+    CONTROL         "", 234, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 200, 123, 135, 11
+    CONTROL         "", 235, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 200, 137, 135, 11
+    CONTROL         "", 236, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 200, 151, 135, 11
+    CONTROL         "", 237, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 200, 165, 135, 11
+    PUSHBUTTON      "&About", IDC_ABOUT, 12, 201, 62, 15
+    PUSHBUTTON      "E&xit StartXP", IDC_EXIT_STARTXP, 80, 201, 67, 15
+    DEFPUSHBUTTON   "OK", IDOK, 236, 201, 50, 15
+    PUSHBUTTON      "Cancel", IDCANCEL, 292, 201, 50, 15
 END
 
-IDD_LAYOUT_RU DIALOGEX 0, 0, 258, 240
-STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+IDD_LAYOUT_RU DIALOGEX 0, 0, 354, 224
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_CENTER
 CAPTION "Настройки StartXP"
 FONT 8, "Tahoma"
 BEGIN
-    LTEXT           "&Ширина меню (пкс):", -1, 12, 14, 105, 10
-    EDITTEXT        IDC_MENU_WIDTH, 124, 11, 42, 14, ES_NUMBER | WS_TABSTOP
-    LTEXT           "&Высота меню (пкс):", -1, 12, 32, 105, 10
-    EDITTEXT        IDC_MENU_HEIGHT, 124, 29, 42, 14, ES_NUMBER | WS_TABSTOP
-    LTEXT           "Ширина &плитки (пкс):", -1, 12, 50, 105, 10
-    EDITTEXT        IDC_TILE_WIDTH, 124, 47, 42, 14, ES_NUMBER | WS_TABSTOP
-    LTEXT           "Размер &значка (пкс):", -1, 12, 68, 105, 10
-    EDITTEXT        IDC_ICON_SIZE, 124, 65, 42, 14, ES_NUMBER | WS_TABSTOP
-    LTEXT           "&Радиус углов (пкс):", -1, 12, 86, 105, 10
-    EDITTEXT        IDC_RADIUS, 124, 83, 42, 14, ES_NUMBER | WS_TABSTOP
-    LTEXT           "Высота &закреплённых (пкс):", -1, 12, 104, 107, 10
-    EDITTEXT        IDC_PIN_HEIGHT, 124, 101, 42, 14, ES_NUMBER | WS_TABSTOP
-    LTEXT           "&Вид списка программ:", -1, 12, 122, 105, 10
-    COMBOBOX        IDC_VIEW_MODE, 124, 119, 93, 58, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    CONTROL         "Показывать &системные ярлыки слева", IDC_SHOW_LINKS, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 143, 180, 12
-    CONTROL         "Открывать папки на &отдельной странице", IDC_FOLDER_PAGE, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 159, 180, 12
-    CONTROL         "&Запускать вместе с Windows", IDC_START_WITH_WINDOWS, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 175, 180, 12
-    CONTROL         "&Скрывать ярлыки деинсталляторов", IDC_HIDE_UNINSTALLERS, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 191, 226, 12
-    PUSHBUTTON      "О про&грамме", IDC_ABOUT, 12, 215, 62, 15
-    PUSHBUTTON      "&Выход", IDC_EXIT_STARTXP, 80, 215, 62, 15
-    DEFPUSHBUTTON   "ОК", IDOK, 144, 215, 47, 15
-    PUSHBUTTON      "Отмена", IDCANCEL, 195, 215, 51, 15
+    CONTROL         "", IDC_SETTINGS_ICON, "Static", SS_ICON, 12, 10, 22, 21
+    LTEXT           "StartXP", -1, 44, 13, 289, 10
+    GROUPBOX        "Оформление", -1, 12, 36, 166, 112
+    GROUPBOX        "Поведение", -1, 12, 153, 166, 41
+    GROUPBOX        "Левое меню", -1, 186, 36, 156, 158
+    LTEXT           "&Ширина меню (пкс):", -1, 20, 50, 108, 10
+    EDITTEXT        IDC_MENU_WIDTH, 131, 48, 35, 12, ES_NUMBER | WS_TABSTOP
+    LTEXT           "&Высота меню (пкс):", -1, 20, 63, 108, 10
+    EDITTEXT        IDC_MENU_HEIGHT, 131, 61, 35, 12, ES_NUMBER | WS_TABSTOP
+    LTEXT           "Ширина &плитки (пкс):", -1, 20, 76, 108, 10
+    EDITTEXT        IDC_TILE_WIDTH, 131, 74, 35, 12, ES_NUMBER | WS_TABSTOP
+    LTEXT           "Размер &значка (пкс):", -1, 20, 89, 108, 10
+    EDITTEXT        IDC_ICON_SIZE, 131, 87, 35, 12, ES_NUMBER | WS_TABSTOP
+    LTEXT           "&Радиус углов (пкс):", -1, 20, 102, 108, 10
+    EDITTEXT        IDC_RADIUS, 131, 100, 35, 12, ES_NUMBER | WS_TABSTOP
+    LTEXT           "Высота &закреплённых (пкс):", -1, 20, 115, 108, 10
+    EDITTEXT        IDC_PIN_HEIGHT, 131, 113, 35, 12, ES_NUMBER | WS_TABSTOP
+    LTEXT           "&Вид списка программ:", -1, 20, 128, 69, 10
+    COMBOBOX        IDC_VIEW_MODE, 93, 125, 73, 58, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    CONTROL         "Открывать папки на &отдельной странице", IDC_FOLDER_PAGE, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 20, 162, 155, 10
+    CONTROL         "&Скрывать ярлыки деинсталляторов", IDC_HIDE_UNINSTALLERS, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 20, 172, 155, 10
+    CONTROL         "&Запускать вместе с Windows", IDC_START_WITH_WINDOWS, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 20, 182, 155, 10
+    CONTROL         "Показывать &левое меню", IDC_SHOW_LINKS, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 193, 50, 144, 10
+    CONTROL         "", 230, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 200, 67, 135, 11
+    CONTROL         "", 231, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 200, 81, 135, 11
+    CONTROL         "", 232, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 200, 95, 135, 11
+    CONTROL         "", 233, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 200, 109, 135, 11
+    CONTROL         "", 234, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 200, 123, 135, 11
+    CONTROL         "", 235, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 200, 137, 135, 11
+    CONTROL         "", 236, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 200, 151, 135, 11
+    CONTROL         "", 237, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 200, 165, 135, 11
+    PUSHBUTTON      "О про&грамме", IDC_ABOUT, 12, 201, 62, 15
+    PUSHBUTTON      "&Выход", IDC_EXIT_STARTXP, 80, 201, 67, 15
+    DEFPUSHBUTTON   "ОК", IDOK, 236, 201, 50, 15
+    PUSHBUTTON      "Отмена", IDCANCEL, 292, 201, 50, 15
 END
