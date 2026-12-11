@@ -20,24 +20,33 @@
 #include <stdlib.h>
 #include <wchar.h>
 
+static BOOL russian;
+static int sidebarWidth = 155;
+
+static const WCHAR *tr(const WCHAR *english, const WCHAR *translated)
+{
+    return russian ? translated : english;
+}
+
 enum { SEARCH = 100, VIEW, OPTIONS, PINS_TOGGLE, FOLDER_BACK, FOLDER_CLOSE, TOGGLE = WM_APP + 1, CHECK_FOREGROUND, OPEN_MENU, DISMISS_MENU };
 enum { XP_ACCOUNT_HEIGHT = 64, ACCOUNT_FRAME_SIZE = 62, ACCOUNT_PICTURE_SIZE = 48 };
-enum { SEARCH_BAR_HEIGHT = 46, FOOTER_HEIGHT = 44, SIDEBAR_WIDTH = 155, CLASSIC_EDGE = 2, PROGRAM_BOTTOM = 1 };
+enum { SEARCH_BAR_HEIGHT = 46, FOOTER_HEIGHT = 44, CLASSIC_EDGE = 2, PROGRAM_BOTTOM = 1 };
 enum { SYSTEM_FIRST = 300, SESSION_LOGOFF = 320, SESSION_SHUTDOWN };
 typedef struct {
-    const WCHAR *label;
+    const WCHAR *label, *russianLabel;
     int csidl;
     const WCHAR *method;
 } SystemLink;
 
 static const SystemLink systemLinks[] = {
-    {L"My Computer", CSIDL_DRIVES, NULL},
-    {L"My Documents", CSIDL_PERSONAL, NULL},
-    {L"Control Panel", CSIDL_CONTROLS, NULL},
-    {L"Printers and Faxes", CSIDL_PRINTERS, NULL},
-    {L"Network Connections", CSIDL_CONNECTIONS, NULL},
-    {L"Search Files", 0, L"FindFiles"},
-    {L"Run...", 0, L"FileRun"}
+    {L"My Computer", L"Мой компьютер", CSIDL_DRIVES, NULL},
+    {L"My Documents", L"Мои документы", CSIDL_PERSONAL, NULL},
+    {L"Control Panel", L"Панель управления", CSIDL_CONTROLS, NULL},
+    {L"Printers and Faxes", L"Принтеры и факсы", CSIDL_PRINTERS, NULL},
+    {L"Network Connections", L"Сетевые подключения", CSIDL_CONNECTIONS, NULL},
+    {L"Search Files", L"Поиск файлов", 0, L"FindFiles"},
+    {L"Run...", L"Выполнить…", 0, L"FileRun"},
+    {L"Add or Remove Programs", L"Установка и удаление программ", 0, NULL}
 };
 #define REPLAY_MARK ((ULONG_PTR)0x53545850)
 
@@ -46,7 +55,7 @@ typedef struct {
     WCHAR relative[MAX_PATH];
     WCHAR name[MAX_PATH];
     int icon, smallIcon;
-    BOOL pinned, folder, topLevel;
+    BOOL pinned, folder, topLevel, uninstaller;
     FILETIME lastWrite;
     int preview[4], previewCount;
 } Item;
@@ -58,12 +67,12 @@ static int loosePreview[4], loosePreviewCount;
 static size_t count, capacity;
 static HWND window, search, content, view, pinsToggle, options;
 static HWND systemButtons[ARRAYSIZE(systemLinks)], logoffButton, shutdownButton;
-enum { SEARCH_LINK = 5, RUN_LINK = 6 };
+enum { SEARCH_LINK = 5, RUN_LINK = 6, APPWIZ_LINK = 7 };
 static HICON systemIcons[ARRAYSIZE(systemLinks)];
 static HBITMAP lunaSessionIcons, lunaAvatarFrame;
 static COLORREF placesText, groupColor;
 static HWND hoveredAction;
-static BOOL showSystemLinks = TRUE, settingsOpen, folderPage;
+static BOOL showSystemLinks = TRUE, settingsOpen, folderPage, hideUninstallers;
 static WCHAR accountName[257], accountDisplayName[257];
 static HBITMAP accountPicture;
 static HWND folderCard, folderList, folderBack, folderClose;
@@ -139,6 +148,83 @@ static int load_icon(const Item *item, const Item *cached, BOOL small)
     return index;
 }
 
+static BOOL uninstall_name(const WCHAR *name)
+{
+    static const WCHAR *prefixes[] = {
+        L"Uninstall", L"Uninstaller", L"Удалить", L"Деинсталляция", L"Деинсталлятор"
+    };
+    for (size_t i = 0; i < ARRAYSIZE(prefixes); ++i) {
+        int length = lstrlenW(prefixes[i]);
+        if (lstrlenW(name) >= length &&
+            CompareStringW(LOCALE_INVARIANT, NORM_IGNORECASE, name, length,
+                           prefixes[i], length) == CSTR_EQUAL &&
+            (!name[length] || wcschr(L" -_.(", name[length])))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL uninstall_target(const WCHAR *target, const WCHAR *arguments)
+{
+    const WCHAR *base = wcsrchr(target, L'\\');
+    base = base ? base + 1 : target;
+    if (uninstall_name(base) || !lstrcmpiW(base, L"unwise.exe") ||
+        !lstrcmpiW(base, L"uninst.exe") || !lstrcmpiW(base, L"unins.exe"))
+        return TRUE;
+    if (lstrlenW(base) == 12 && !_wcsnicmp(base, L"unins", 5) &&
+        base[5] >= L'0' && base[5] <= L'9' && base[6] >= L'0' && base[6] <= L'9' &&
+        base[7] >= L'0' && base[7] <= L'9' && !lstrcmpiW(base + 8, L".exe"))
+        return TRUE;
+    if (lstrcmpiW(base, L"msiexec.exe") && lstrcmpiW(base, L"msiexec")) return FALSE;
+    WCHAR command[1032] = L"msiexec ";
+    lstrcpynW(command + 8, arguments, ARRAYSIZE(command) - 8);
+    int argc;
+    WCHAR **argv = CommandLineToArgvW(command, &argc);
+    if (!argv) return FALSE;
+    BOOL uninstall = FALSE;
+    for (int i = 1; i < argc; ++i) {
+        const WCHAR *arg = argv[i];
+        if (*arg != L'/' && *arg != L'-') continue;
+        size_t length = wcscspn(arg, L"{");
+        if ((length == 2 && !_wcsnicmp(arg + 1, L"x", 1)) ||
+            (length == 10 && !_wcsnicmp(arg + 1, L"uninstall", 9))) {
+            uninstall = TRUE;
+            break;
+        }
+    }
+    LocalFree(argv);
+    return uninstall;
+}
+
+static BOOL shortcut_uninstalls(const Item *item)
+{
+    if (item->folder) return FALSE;
+    const WCHAR *extension = wcsrchr(item->path, L'.');
+    if (!extension || lstrcmpiW(extension, L".lnk")) return FALSE;
+    if (uninstall_name(item->name)) return TRUE;
+    IShellLinkW *link = NULL;
+    if (FAILED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER,
+                                &IID_IShellLinkW, (void **)&link))) return FALSE;
+    IPersistFile *file = NULL;
+    BOOL uninstaller = FALSE;
+    if (SUCCEEDED(IShellLinkW_QueryInterface(link, &IID_IPersistFile, (void **)&file))) {
+        if (SUCCEEDED(IPersistFile_Load(file, item->path, STGM_READ))) {
+            WCHAR target[MAX_PATH] = L"", arguments[1024] = L"";
+            IShellLinkW_GetPath(link, target, ARRAYSIZE(target), NULL, SLGP_RAWPATH);
+            IShellLinkW_GetArguments(link, arguments, ARRAYSIZE(arguments));
+            uninstaller = uninstall_target(target, arguments);
+        }
+        IPersistFile_Release(file);
+    }
+    IShellLinkW_Release(link);
+    return uninstaller;
+}
+
+static BOOL show_item(const Item *item)
+{
+    return !hideUninstallers || !item->uninstaller;
+}
+
 static void add_item(const WCHAR *path, const WCHAR *relative, const WCHAR *filename,
                      BOOL folder, BOOL topLevel, FILETIME lastWrite)
 {
@@ -182,6 +268,7 @@ static void add_item(const WCHAR *path, const WCHAR *relative, const WCHAR *file
                                                sizeof(*cachedItems), compare_items) : NULL;
     if (cached && (cached->folder != folder || CompareFileTime(&lastWrite, &cached->lastWrite)))
         cached = NULL;
+    item->uninstaller = cached ? cached->uninstaller : shortcut_uninstalls(item);
     item->icon = load_icon(item, cached, FALSE);
     item->smallIcon = load_icon(item, cached, TRUE);
 }
@@ -288,7 +375,7 @@ static void launch(int index)
     }
     hide_menu();
     if ((INT_PTR)ShellExecuteW(window, L"open", item->path, NULL, NULL, SW_SHOWNORMAL) <= 32)
-        MessageBoxW(NULL, item->name, L"Could not open shortcut", MB_ICONERROR);
+        MessageBoxW(NULL, item->name, tr(L"Could not open shortcut", L"Не удалось открыть ярлык"), MB_ICONERROR);
 }
 
 static HRESULT create_folder_link(const WCHAR *source, const WCHAR *destination)
@@ -421,7 +508,7 @@ static BOOL finish_shortcut_drag(HWND hwnd, LPARAM coordinates)
     if (GetWindowRect(window, &menu) && !PtInRect(&menu, point)) {
         hide_menu();
         if (!copy_shortcut_to_desktop(&shortcutDrag.item))
-            MessageBoxW(NULL, shortcutDrag.item.name, L"Could not create Desktop shortcut", MB_ICONERROR);
+            MessageBoxW(NULL, shortcutDrag.item.name, tr(L"Could not create Desktop shortcut", L"Не удалось создать ярлык на рабочем столе"), MB_ICONERROR);
     }
     return TRUE;
 }
@@ -560,7 +647,7 @@ static void refresh(BOOL fromTop)
         const int pinnedStart = flow.y;
         int pinCount = 0;
         for (size_t i = 0; i < count; ++i) {
-            if (!items[i].pinned) continue;
+            if (!items[i].pinned || !show_item(&items[i])) continue;
             if (++pinCount <= columns * 2 || pinsExpanded) add_shortcut(&flow, i);
         }
         pinOverflow = pinCount > columns * 2;
@@ -581,7 +668,7 @@ static void refresh(BOOL fromTop)
     size_t firstResult = entryCount;
     BOOL looseShortcuts = FALSE;
     for (size_t i = 0; i < count; ++i) {
-        if (!matches(items[i].name, query) || (!searching && !items[i].topLevel)) continue;
+        if (!show_item(&items[i]) || !matches(items[i].name, query) || (!searching && !items[i].topLevel)) continue;
         if (!searching && viewMode == CATEGORY && !items[i].folder) {
             looseShortcuts = TRUE;
             continue;
@@ -618,7 +705,7 @@ static void layout(void)
     RECT rect = client(window);
     int width = rect.right, height = rect.bottom;
     int contentTop = accountHeight + SEARCH_BAR_HEIGHT;
-    int contentLeft = showSystemLinks ? SIDEBAR_WIDTH + programLeftEdge : theme ? 0 : CLASSIC_EDGE;
+    int contentLeft = showSystemLinks ? sidebarWidth + programLeftEdge : theme ? 0 : CLASSIC_EDGE;
     int available = height - contentTop - FOOTER_HEIGHT - 20;
     int linkStep = max(17, min(29, available / (int)ARRAYSIZE(systemButtons)));
     int linkGap = linkStep >= 26 ? 10 : 4;
@@ -631,7 +718,7 @@ static void layout(void)
     for (size_t i = 0; i < ARRAYSIZE(systemButtons); ++i) {
         HWND button = systemButtons[i];
         MoveWindow(button, linkLeft, contentTop + 10 + (int)i * linkStep + (i >= 2 ? linkGap : 0),
-                   SIDEBAR_WIDTH - linkLeft - 8, linkStep - 1, TRUE);
+                   sidebarWidth - linkLeft - 8, linkStep - 1, TRUE);
         ShowWindow(button, showSystemLinks ? SW_SHOWNA : SW_HIDE);
     }
     MoveWindow(options, 13, height - 35, 89, 26, TRUE);
@@ -688,7 +775,7 @@ static RECT menu_band(int part)
     else {
         rect.top = accountHeight + SEARCH_BAR_HEIGHT;
         /* Its outer edge stays outside the visible sidebar. The program pane owns the join. */
-        rect.right = SIDEBAR_WIDTH + (theme ? programRightEdge : 0);
+        rect.right = sidebarWidth + (theme ? programRightEdge : 0);
         rect.bottom -= FOOTER_HEIGHT;
     }
     return rect;
@@ -742,7 +829,7 @@ static void paint_program_separator(HDC dc, RECT band)
     if (!saved) return;
     IntersectClipRect(dc, band.left + programLeftEdge, band.top, band.right - programRightEdge,
                       band.top + height);
-    int join = showSystemLinks ? SIDEBAR_WIDTH : (band.left + band.right) / 2;
+    int join = showSystemLinks ? sidebarWidth : (band.left + band.right) / 2;
     RECT left = {band.left, band.top, join, band.bottom};
     RECT right = {join, band.top, band.right, band.bottom};
     /* Luna's accent runs toward the join in ProgList and away from it in PlacesList. */
@@ -882,18 +969,18 @@ static void paint_entry(HDC dc, int index, RECT rect)
     if (!is_shortcut(entry)) {
         const WCHAR *label;
         switch (entry->item) {
-        case PINS_HEADER: label = L"Pinned"; break;
-        case APPS_HEADER: label = L"All programs"; break;
-        case RESULTS_HEADER: label = L"Search results"; break;
-        case EMPTY_PINS: label = L"Right-click a shortcut to pin it here."; break;
-        default: label = L"No shortcuts found."; break;
+        case PINS_HEADER: label = tr(L"Pinned", L"Закреплённые"); break;
+        case APPS_HEADER: label = tr(L"All programs", L"Все программы"); break;
+        case RESULTS_HEADER: label = tr(L"Search results", L"Результаты поиска"); break;
+        case EMPTY_PINS: label = tr(L"Right-click a shortcut to pin it here.", L"Закрепите ярлык через контекстное меню."); break;
+        default: label = tr(L"No shortcuts found.", L"Ярлыки не найдены."); break;
         }
         if (entry->item <= EMPTY_PINS)
             SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
         HFONT previous = NULL;
         if (entry->item > EMPTY_PINS && headingFont)
             previous = SelectObject(dc, headingFont);
-        DrawTextW(dc, label, -1, &rect, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        DrawTextW(dc, label, -1, &rect, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
         if (previous) SelectObject(dc, previous);
         return;
     }
@@ -905,7 +992,7 @@ static void paint_entry(HDC dc, int index, RECT rect)
     }
 
     const Item *item = (size_t)entry->item < count ? &items[entry->item] : NULL;
-    const WCHAR *name = item ? item->name : L"Other shortcuts";
+    const WCHAR *name = item ? item->name : tr(L"Other shortcuts", L"Другие ярлыки");
     if (entry->tile) {
         int left = (rect.left + rect.right - iconSize) / 2;
         int shown = !item ? loosePreviewCount : entry->preview ? item->previewCount : 0;
@@ -1105,7 +1192,7 @@ static void item_context_menu(int index, POINT point)
             IContextMenu_QueryInterface(context, &IID_IContextMenu2, (void **)&activeShellMenu2);
     }
     if (shellCount) AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, MF_STRING, PIN_COMMAND, item.pinned ? L"Unpin from StartXP" : L"Pin to StartXP");
+    AppendMenuW(menu, MF_STRING, PIN_COMMAND, item.pinned ? tr(L"Unpin from StartXP", L"Открепить от StartXP") : tr(L"Pin to StartXP", L"Закрепить в StartXP"));
     int choice = popup(menu, point);
 
     if (activeShellMenu3) IContextMenu3_Release(activeShellMenu3);
@@ -1131,7 +1218,7 @@ static void item_context_menu(int index, POINT point)
         invoke.ptInvoke = point;
         hide_menu();
         if (FAILED(IContextMenu_InvokeCommand(context, (CMINVOKECOMMANDINFO *)&invoke)))
-            MessageBoxW(NULL, item.name, L"Windows could not run the selected command", MB_ICONERROR);
+            MessageBoxW(NULL, item.name, tr(L"Windows could not run the selected command", L"Не удалось выполнить команду"), MB_ICONERROR);
     }
     if (context) IContextMenu_Release(context);
 }
@@ -1273,13 +1360,15 @@ static void build_previews(void)
     loosePreviewCount = 0;
     for (size_t i = 0; i < count; ++i) {
         Item *item = &items[i];
+        item->previewCount = 0;
+        if (!show_item(item)) continue;
         if (!item->folder) {
             if (item->topLevel && loosePreviewCount < 4)
                 loosePreview[loosePreviewCount++] = item->smallIcon;
             continue;
         }
         for (size_t j = 0; j < count && item->previewCount < 4; ++j) {
-            if (belongs_to_folder(&items[j], item->relative))
+            if (show_item(&items[j]) && belongs_to_folder(&items[j], item->relative))
                 item->preview[item->previewCount++] = items[j].smallIcon;
         }
     }
@@ -1567,7 +1656,7 @@ static LRESULT CALLBACK folder_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
             RECT empty = {14, titleBottom + 5, rect.right - 14, rect.bottom - 12};
             SelectObject(dc, menuFont);
             SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
-            DrawTextW(dc, L"No shortcuts", -1, &empty, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+            DrawTextW(dc, tr(L"No shortcuts", L"Нет ярлыков"), -1, &empty, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
         }
         SelectObject(dc, oldFont);
         EndPaint(hwnd, &paint);
@@ -1698,7 +1787,7 @@ static void show_folder(int index, int direction)
         }
     }
     const WCHAR *name = wcsrchr(openFolder, L'\\');
-    lstrcpyW(folderCaption, looseFolder ? L"Other shortcuts" : name ? name + 1 : openFolder);
+    lstrcpyW(folderCaption, looseFolder ? tr(L"Other shortcuts", L"Другие ярлыки") : name ? name + 1 : openFolder);
     if (folderPage) ShowScrollBar(content, SB_VERT, FALSE);
     RECT rect = client(content);
     int width = folderPage ? rect.right : min(442, max(1, rect.right - 28));
@@ -1712,6 +1801,7 @@ static void show_folder(int index, int direction)
     ListView_DeleteAllItems(folderList);
     for (size_t i = 0; i < count; ++i) {
         Item *item = &items[i];
+        if (!show_item(item)) continue;
         if (looseFolder ? !item->topLevel || item->folder : !belongs_to_folder(item, openFolder))
             continue;
         LVITEMW row = {0};
@@ -1850,18 +1940,18 @@ static LRESULT CALLBACK folder_drag_proc(HWND hwnd, UINT message, WPARAM wParam,
 
 static const WCHAR *view_label(void)
 {
-    if (viewMode == CATEGORY) return L"View: Category";
-    if (viewMode == LIST) return L"View: List";
-    return L"View: Grid";
+    if (viewMode == CATEGORY) return tr(L"View: Category", L"Вид: категории");
+    if (viewMode == LIST) return tr(L"View: List", L"Вид: список");
+    return tr(L"View: Grid", L"Вид: значки");
 }
 
 static void change_view(void)
 {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
-    AppendMenuW(menu, MF_STRING | (viewMode == CATEGORY ? MF_CHECKED : 0), 3, L"Category");
-    AppendMenuW(menu, MF_STRING | (viewMode == GRID ? MF_CHECKED : 0), 1, L"Grid");
-    AppendMenuW(menu, MF_STRING | (viewMode == LIST ? MF_CHECKED : 0), 2, L"List");
+    AppendMenuW(menu, MF_STRING | (viewMode == CATEGORY ? MF_CHECKED : 0), 3, tr(L"Category", L"Категории"));
+    AppendMenuW(menu, MF_STRING | (viewMode == GRID ? MF_CHECKED : 0), 1, tr(L"Grid", L"Значки"));
+    AppendMenuW(menu, MF_STRING | (viewMode == LIST ? MF_CHECKED : 0), 2, tr(L"List", L"Список"));
     RECT rect;
     GetWindowRect(view, &rect);
     int choice = popup(menu, (POINT){rect.left, rect.bottom});
@@ -1908,7 +1998,15 @@ static void open_system_link(int index)
     const SystemLink *link = &systemLinks[index];
     hide_menu();
     BOOL opened = FALSE;
-    if (link->method) {
+    if (index == APPWIZ_LINK) {
+        WCHAR controlPath[MAX_PATH];
+        UINT length = GetSystemDirectoryW(controlPath, ARRAYSIZE(controlPath));
+        if (length && length + ARRAYSIZE(L"\\control.exe") <= ARRAYSIZE(controlPath)) {
+            lstrcatW(controlPath, L"\\control.exe");
+            opened = (INT_PTR)ShellExecuteW(NULL, L"open", controlPath, L"appwiz.cpl",
+                                            NULL, SW_SHOWNORMAL) > 32;
+        }
+    } else if (link->method) {
         opened = SUCCEEDED(shell_dialog(link->method));
     } else {
         LPITEMIDLIST folder = system_folder(index);
@@ -1922,7 +2020,7 @@ static void open_system_link(int index)
             CoTaskMemFree(folder);
         }
     }
-    if (!opened) MessageBoxW(NULL, link->label, L"Could not open system shortcut", MB_ICONERROR);
+    if (!opened) MessageBoxW(NULL, tr(link->label, link->russianLabel), tr(L"Could not open system shortcut", L"Не удалось открыть системный ярлык"), MB_ICONERROR);
 }
 
 static void session_action(BOOL logoff)
@@ -1930,7 +2028,7 @@ static void session_action(BOOL logoff)
     hide_menu();
     if (!logoff) {
         if (FAILED(shell_dialog(L"ShutdownWindows")))
-            MessageBoxW(NULL, L"Could not open the Windows power dialog.", L"StartXP", MB_ICONERROR);
+            MessageBoxW(NULL, tr(L"Could not open the Windows power dialog.", L"Не удалось открыть окно выключения Windows."), L"StartXP", MB_ICONERROR);
         return;
     }
     /* Windows XP's shell selects the dialog and available actions for this session. */
@@ -1941,7 +2039,7 @@ static void session_action(BOOL logoff)
     if (showLogoff)
         showLogoff(NULL);
     else
-        MessageBoxW(NULL, L"Could not open the Windows logoff dialog.", L"StartXP", MB_ICONERROR);
+        MessageBoxW(NULL, tr(L"Could not open the Windows logoff dialog.", L"Не удалось открыть окно выхода из Windows."), L"StartXP", MB_ICONERROR);
 }
 
 static void load_system_icons(void)
@@ -1957,6 +2055,9 @@ static void load_system_icons(void)
     WCHAR path[MAX_PATH];
     UINT length = GetSystemDirectoryW(path, ARRAYSIZE(path));
     if (length && length + 12 < ARRAYSIZE(path)) {
+        lstrcatW(path, L"\\appwiz.cpl");
+        ExtractIconExW(path, 0, NULL, &systemIcons[APPWIZ_LINK], 1);
+        path[length] = 0;
         lstrcatW(path, L"\\shell32.dll");
         if (!systemIcons[SEARCH_LINK]) ExtractIconExW(path, -23, NULL, &systemIcons[SEARCH_LINK], 1);
         if (!systemIcons[RUN_LINK]) ExtractIconExW(path, -25, NULL, &systemIcons[RUN_LINK], 1);
@@ -2387,14 +2488,15 @@ static INT_PTR CALLBACK layout_dialog(HWND dialog, UINT message, WPARAM wParam, 
     (void)lParam;
     switch (message) {
     case WM_INITDIALOG:
+        CheckDlgButton(dialog, IDC_HIDE_UNINSTALLERS, hideUninstallers ? BST_CHECKED : BST_UNCHECKED);
         for (size_t i = 0; i < ARRAYSIZE(settingsFields); ++i) {
             NumberSetting *field = &settingsFields[i];
             SendDlgItemMessageW(dialog, field->control, EM_SETLIMITTEXT, 4, 0);
             SetDlgItemInt(dialog, field->control, (UINT)*field->value, FALSE);
         }
-        SendDlgItemMessageW(dialog, IDC_VIEW_MODE, CB_ADDSTRING, 0, (LPARAM)L"Grid");
-        SendDlgItemMessageW(dialog, IDC_VIEW_MODE, CB_ADDSTRING, 0, (LPARAM)L"List");
-        SendDlgItemMessageW(dialog, IDC_VIEW_MODE, CB_ADDSTRING, 0, (LPARAM)L"Category");
+        SendDlgItemMessageW(dialog, IDC_VIEW_MODE, CB_ADDSTRING, 0, (LPARAM)tr(L"Grid", L"Значки"));
+        SendDlgItemMessageW(dialog, IDC_VIEW_MODE, CB_ADDSTRING, 0, (LPARAM)tr(L"List", L"Список"));
+        SendDlgItemMessageW(dialog, IDC_VIEW_MODE, CB_ADDSTRING, 0, (LPARAM)tr(L"Category", L"Категории"));
         SendDlgItemMessageW(dialog, IDC_VIEW_MODE, CB_SETCURSEL, viewMode, 0);
         CheckDlgButton(dialog, IDC_SHOW_LINKS, showSystemLinks ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(dialog, IDC_FOLDER_PAGE, folderPage ? BST_CHECKED : BST_UNCHECKED);
@@ -2402,6 +2504,20 @@ static INT_PTR CALLBACK layout_dialog(HWND dialog, UINT message, WPARAM wParam, 
         return TRUE;
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
+        case IDC_ABOUT: {
+            const WCHAR *description = tr(
+                L"Idea by Daniel Myslivets\nAn improved Start menu",
+                L"Автор идеи — Daniel Myslivets\nУлучшенное меню «Пуск»");
+            char ansi[256];
+            BOOL substituted = FALSE;
+            HICON icon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDI_STARTXP));
+            if (WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, description, -1,
+                                    ansi, sizeof(ansi), NULL, &substituted) && !substituted)
+                ShellAboutA(dialog, "StartXP", ansi, icon);
+            else
+                ShellAboutW(dialog, L"StartXP", description, icon);
+            return TRUE;
+        }
         case IDCANCEL:
         case IDC_EXIT_STARTXP:
             EndDialog(dialog, LOWORD(wParam));
@@ -2414,9 +2530,10 @@ static INT_PTR CALLBACK layout_dialog(HWND dialog, UINT message, WPARAM wParam, 
                 values[i] = GetDlgItemInt(dialog, field->control, &valid, FALSE);
                 if (!valid || values[i] < field->minimum || values[i] > field->maximum) {
                     WCHAR messageText[150];
-                    wsprintfW(messageText, L"%s must be between %u and %u.",
-                              field->key, field->minimum, field->maximum);
-                    MessageBoxW(dialog, messageText, L"StartXP Settings", MB_ICONINFORMATION);
+                    wsprintfW(messageText, tr(L"Enter a value between %u and %u.",
+                                              L"Введите значение от %u до %u."),
+                              field->minimum, field->maximum);
+                    MessageBoxW(dialog, messageText, tr(L"StartXP Settings", L"Настройки StartXP"), MB_ICONINFORMATION);
                     SetFocus(GetDlgItem(dialog, field->control));
                     return TRUE;
                 }
@@ -2424,8 +2541,8 @@ static INT_PTR CALLBACK layout_dialog(HWND dialog, UINT message, WPARAM wParam, 
 
             BOOL startup = IsDlgButtonChecked(dialog, IDC_START_WITH_WINDOWS) == BST_CHECKED;
             if (startup != startup_enabled() && !set_startup(startup)) {
-                MessageBoxW(dialog, L"Could not change startup for this Windows account.",
-                            L"StartXP Settings", MB_ICONWARNING);
+                MessageBoxW(dialog, tr(L"Could not change startup for this Windows account.", L"Не удалось изменить автозапуск для этой учётной записи Windows."),
+                            tr(L"StartXP Settings", L"Настройки StartXP"), MB_ICONWARNING);
                 return TRUE;
             }
             BOOL saved = TRUE;
@@ -2439,6 +2556,10 @@ static INT_PTR CALLBACK layout_dialog(HWND dialog, UINT message, WPARAM wParam, 
             int selectedMode = (int)SendDlgItemMessageW(dialog, IDC_VIEW_MODE, CB_GETCURSEL, 0, 0);
             if (selectedMode >= GRID && selectedMode <= CATEGORY) viewMode = selectedMode;
             showSystemLinks = IsDlgButtonChecked(dialog, IDC_SHOW_LINKS) == BST_CHECKED;
+            hideUninstallers = IsDlgButtonChecked(dialog, IDC_HIDE_UNINSTALLERS) == BST_CHECKED;
+            if (!WritePrivateProfileStringW(L"Layout", L"HideUninstallers",
+                                            hideUninstallers ? L"1" : L"0", settings))
+                saved = FALSE;
             folderPage = IsDlgButtonChecked(dialog, IDC_FOLDER_PAGE) == BST_CHECKED;
             if (!WritePrivateProfileStringW(L"Layout", L"FolderPage", folderPage ? L"1" : L"0", settings))
                 saved = FALSE;
@@ -2447,8 +2568,8 @@ static INT_PTR CALLBACK layout_dialog(HWND dialog, UINT message, WPARAM wParam, 
                 saved = FALSE;
             if (!WritePrivateProfileStringW(L"Layout", L"SystemLinks", showSystemLinks ? L"1" : L"0", settings))
                 saved = FALSE;
-            if (!saved) MessageBoxW(dialog, L"Some settings could not be saved to disk.",
-                                    L"StartXP Settings", MB_ICONWARNING);
+            if (!saved) MessageBoxW(dialog, tr(L"Some settings could not be saved to disk.", L"Не удалось сохранить некоторые настройки."),
+                                    tr(L"StartXP Settings", L"Настройки StartXP"), MB_ICONWARNING);
             EndDialog(dialog, IDOK);
             return TRUE;
         }
@@ -2465,16 +2586,17 @@ static void show_options(void)
     int previousIconSize = iconSize;
     hide_menu();
     settingsOpen = TRUE;
-    INT_PTR result = DialogBoxParamW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDD_LAYOUT), NULL,
+    INT_PTR result = DialogBoxParamW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(russian ? IDD_LAYOUT_RU : IDD_LAYOUT), NULL,
                                      layout_dialog, 0);
     settingsOpen = FALSE;
     if (result == IDC_EXIT_STARTXP) {
         DestroyWindow(window);
         return;
     }
-    if (result == -1) MessageBoxW(NULL, L"Could not open StartXP Settings.", L"StartXP", MB_ICONERROR);
+    if (result == -1) MessageBoxW(NULL, tr(L"Could not open StartXP Settings.", L"Не удалось открыть настройки StartXP."), L"StartXP", MB_ICONERROR);
     if (result == IDOK) {
         if (previousIconSize != iconSize) update_catalog();
+        else build_previews();
         ListView_SetIconSpacing(folderList, max(tileWidth, 76), iconSize + 42);
         SetWindowTextW(view, view_label());
         layout();
@@ -2497,7 +2619,7 @@ static LRESULT CALLBACK search_cue(HWND hwnd, UINT message, WPARAM wParam, LPARA
             SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
             RECT rect = client(hwnd);
             rect.left += 3;
-            DrawTextW(dc, L"Search programs", -1, &rect, DT_SINGLELINE | DT_VCENTER);
+            DrawTextW(dc, tr(L"Search programs", L"Поиск программ"), -1, &rect, DT_SINGLELINE | DT_VCENTER);
             SelectObject(dc, oldFont);
             ReleaseDC(hwnd, dc);
         }
@@ -2658,7 +2780,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
                                  GetModuleHandleW(NULL), NULL);
         SendMessageW(search, EM_SETLIMITTEXT, MAX_PATH - 1, 0);
         SendMessageW(search, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(3, 3));
-        if (!SendMessageW(search, EM_SETCUEBANNER, TRUE, (LPARAM)L"Search programs"))
+        if (!SendMessageW(search, EM_SETCUEBANNER, TRUE, (LPARAM)tr(L"Search programs", L"Поиск программ")))
             SetWindowSubclass(search, search_cue, 1, 0);
         content = CreateWindowExW(WS_EX_CONTROLPARENT, L"StartXP.Content", NULL,
                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WS_CLIPCHILDREN,
@@ -2666,15 +2788,15 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
         view = control(L"BUTTON", view_label(), WS_TABSTOP | BS_OWNERDRAW, VIEW);
         SetParent(view, content);
         SetWindowSubclass(view, action_hover, 1, 1);
-        pinsToggle = control(L"BUTTON", L"Show less", WS_TABSTOP | BS_OWNERDRAW, PINS_TOGGLE);
+        pinsToggle = control(L"BUTTON", tr(L"Show less", L"Свернуть"), WS_TABSTOP | BS_OWNERDRAW, PINS_TOGGLE);
         SetParent(pinsToggle, content);
         SetWindowSubclass(pinsToggle, action_hover, 1, 1);
         folderCard = CreateWindowExW(WS_EX_CONTROLPARENT, L"StartXP.Folder", NULL,
                                     WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, 0, 0, 0, 0,
                                     content, NULL, GetModuleHandleW(NULL), NULL);
-        folderBack = control(L"BUTTON", L"Back", WS_TABSTOP | BS_OWNERDRAW, FOLDER_BACK);
+        folderBack = control(L"BUTTON", tr(L"Back", L"Назад"), WS_TABSTOP | BS_OWNERDRAW, FOLDER_BACK);
         SetWindowSubclass(folderBack, action_hover, 1, 1);
-        folderClose = control(L"BUTTON", L"Close", WS_TABSTOP, FOLDER_CLOSE);
+        folderClose = control(L"BUTTON", tr(L"Close", L"Закрыть"), WS_TABSTOP, FOLDER_CLOSE);
         folderList = control(WC_LISTVIEWW, L"", WS_TABSTOP | LVS_ICON | LVS_SINGLESEL |
                              LVS_AUTOARRANGE | LVS_SHAREIMAGELISTS | LVS_NOLABELWRAP, 0);
         SetParent(folderBack, folderCard);
@@ -2688,16 +2810,16 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
         DWORD length = ARRAYSIZE(accountName);
         if (!GetUserNameW(accountName, &length)) lstrcpyW(accountName, L"StartXP");
         lstrcpyW(accountDisplayName, accountName);
-        options = control(L"BUTTON", L"Settings", WS_TABSTOP | BS_OWNERDRAW, OPTIONS);
+        options = control(L"BUTTON", tr(L"Settings", L"Настройки"), WS_TABSTOP | BS_OWNERDRAW, OPTIONS);
         SetWindowSubclass(options, action_hover, 1, 1);
         load_view_icons();
         for (size_t i = 0; i < ARRAYSIZE(systemButtons); ++i) {
-            systemButtons[i] = control(L"BUTTON", systemLinks[i].label, WS_TABSTOP | BS_OWNERDRAW,
+            systemButtons[i] = control(L"BUTTON", tr(systemLinks[i].label, systemLinks[i].russianLabel), WS_TABSTOP | BS_OWNERDRAW,
                                        SYSTEM_FIRST + (int)i);
             SetWindowSubclass(systemButtons[i], action_hover, 1, 0);
         }
-        logoffButton = control(L"BUTTON", L"Log Off", WS_TABSTOP | BS_OWNERDRAW, SESSION_LOGOFF);
-        shutdownButton = control(L"BUTTON", L"Turn Off Computer", WS_TABSTOP | BS_OWNERDRAW, SESSION_SHUTDOWN);
+        logoffButton = control(L"BUTTON", tr(L"Log Off", L"Выход из системы"), WS_TABSTOP | BS_OWNERDRAW, SESSION_LOGOFF);
+        shutdownButton = control(L"BUTTON", tr(L"Turn Off Computer", L"Выключение компьютера"), WS_TABSTOP | BS_OWNERDRAW, SESSION_SHUTDOWN);
         SetWindowSubclass(logoffButton, action_hover, 1, 0);
         SetWindowSubclass(shutdownButton, action_hover, 1, 0);
         lunaSessionIcons = load_luna_bitmap(L"BLUE_STARTPANELLOGOFFBUTTONS_BMP");
@@ -2717,11 +2839,11 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
         RECT searchBar = {0, accountHeight, rect.right, accountHeight + SEARCH_BAR_HEIGHT};
         RECT footer = menu_band(SPP_LOGOFF);
         draw_panel(dc, searchBar, SPP_PLACESLIST, COLOR_BTNFACE);
-        RECT programs = {showSystemLinks ? SIDEBAR_WIDTH : 0, searchBar.bottom,
+        RECT programs = {showSystemLinks ? sidebarWidth : 0, searchBar.bottom,
                          rect.right, footer.top};
         if (showSystemLinks) {
             RECT sidebar = menu_band(SPP_PLACESLIST);
-            RECT visible = {sidebar.left, sidebar.top, SIDEBAR_WIDTH, sidebar.bottom};
+            RECT visible = {sidebar.left, sidebar.top, sidebarWidth, sidebar.bottom};
             int saved = SaveDC(dc);
             if (saved) {
                 IntersectClipRect(dc, visible.left, visible.top, visible.right, visible.bottom);
@@ -2731,11 +2853,11 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
                 FillRect(dc, &visible, GetSysColorBrush(COLOR_BTNFACE));
             }
             RECT rule = {max(15, programLeftEdge + 8), sidebar.top + 73,
-                         SIDEBAR_WIDTH - 15, sidebar.top + 74};
+                         sidebarWidth - 15, sidebar.top + 74};
             FillRect(dc, &rule, GetSysColorBrush(COLOR_3DSHADOW));
         }
         paint_program_frame(dc, programs);
-        RECT leftPane = {0, searchBar.top, showSystemLinks ? SIDEBAR_WIDTH : searchBar.right,
+        RECT leftPane = {0, searchBar.top, showSystemLinks ? sidebarWidth : searchBar.right,
                          showSystemLinks ? programs.bottom : searchBar.bottom};
         if (theme) paint_outer_edge(dc, leftPane, TRUE);
         paint_program_separator(dc, searchBar);
@@ -2820,7 +2942,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
             change_view();
         else if (LOWORD(wParam) == PINS_TOGGLE) {
             pinsExpanded = !pinsExpanded;
-            SetWindowTextW(pinsToggle, pinsExpanded ? L"Show less" : L"Show more");
+            SetWindowTextW(pinsToggle, pinsExpanded ? tr(L"Show less", L"Свернуть") : tr(L"Show more", L"Показать ещё"));
             refresh(FALSE);
         } else if (LOWORD(wParam) == FOLDER_BACK) {
             parent_folder();
@@ -2901,11 +3023,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
         WritePrivateProfileStringW(L"Layout", L"Height", L"530", settings);
         WritePrivateProfileStringW(L"Layout", L"TileWidth", L"88", settings);
     }
+    russian = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN;
+    sidebarWidth = russian ? 214 : 172;
     menuWidth = setting(L"Width", 640, 420, 1200);
     menuHeight = setting(L"Height", 530, 380, 1000);
     tileWidth = setting(L"TileWidth", 88, 64, 160);
     cornerRadius = setting(L"Radius", 5, 0, 20);
     showSystemLinks = setting(L"SystemLinks", 1, 0, 1) != 0;
+    hideUninstallers = setting(L"HideUninstallers", 0, 0, 1) != 0;
     folderPage = setting(L"FolderPage", 0, 0, 1) != 0;
     pinnedHeight = setting(L"PinnedHeight", 0, 0, 190);
     viewMode = setting(L"View", setting(L"Grid", 1, 0, 1) ? GRID : LIST, GRID, CATEGORY);
@@ -2941,7 +3066,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
                                0, 0, menuWidth, menuHeight, NULL, NULL, instance, NULL);
     if (!hwnd) return 1;
     if (!RegisterHotKey(hwnd, 1, MOD_CONTROL | MOD_SHIFT, VK_SPACE))
-        MessageBoxW(hwnd, L"Ctrl+Shift+Space is already in use.", L"StartXP", MB_ICONWARNING);
+        MessageBoxW(hwnd, tr(L"Ctrl+Shift+Space is already in use.", L"Сочетание Ctrl+Shift+Space уже используется."), L"StartXP", MB_ICONWARNING);
     if (lstrcmpiW(command, L"--standalone")) {
         inputReady = CreateEventW(NULL, TRUE, FALSE, NULL);
         if (inputReady) {
@@ -2953,7 +3078,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
                                          NULL, observe_foreground, 0, 0,
                                          WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         if ((!keyboard || !mouse) && !startup)
-            MessageBoxW(hwnd, L"Some Start inputs could not be hooked. Use Ctrl+Shift+Space.",
+            MessageBoxW(hwnd, tr(L"Some Start inputs could not be hooked. Use Ctrl+Shift+Space.", L"Не удалось перехватить некоторые команды меню «Пуск». Используйте Ctrl+Shift+Space."),
                         L"StartXP", MB_ICONWARNING);
     }
     const int folders[] = {CSIDL_STARTMENU, CSIDL_COMMON_STARTMENU};
