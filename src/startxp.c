@@ -21,7 +21,7 @@
 #include <wchar.h>
 
 static BOOL russian;
-static int sidebarWidth = 155;
+enum { SIDEBAR_WIDTH = 172 };
 
 static const WCHAR *tr(const WCHAR *english, const WCHAR *translated)
 {
@@ -46,7 +46,7 @@ static const SystemLink systemLinks[] = {
     {L"Network Connections", L"Сетевые подключения", CSIDL_CONNECTIONS, NULL},
     {L"Search Files", L"Поиск файлов", 0, L"FindFiles"},
     {L"Run...", L"Выполнить…", 0, L"FileRun"},
-    {L"Add or Remove Programs", L"Установка и удаление программ", 0, NULL}
+    {L"Add or Remove Programs", L"Установленное ПО", 0, NULL}
 };
 enum { ALL_SYSTEM_LINKS = (1u << ARRAYSIZE(systemLinks)) - 1 };
 static unsigned enabledSystemLinks = ALL_SYSTEM_LINKS;
@@ -720,7 +720,7 @@ static void layout(void)
     RECT rect = client(window);
     int width = rect.right, height = rect.bottom;
     int contentTop = accountHeight + SEARCH_BAR_HEIGHT;
-    int contentLeft = sidebar_visible() ? sidebarWidth + programLeftEdge : theme ? 0 : CLASSIC_EDGE;
+    int contentLeft = sidebar_visible() ? SIDEBAR_WIDTH + programLeftEdge : theme ? 0 : CLASSIC_EDGE;
     int available = height - contentTop - FOOTER_HEIGHT - 20;
     int visibleLinks = 0;
     for (size_t i = 0; i < ARRAYSIZE(systemButtons); ++i)
@@ -741,7 +741,7 @@ static void layout(void)
         if (visible) {
             MoveWindow(button, linkLeft, contentTop + 10 + row * linkStep +
                        (i >= 2 && showGap ? linkGap : 0),
-                       sidebarWidth - linkLeft - 8, linkStep - 1, TRUE);
+                       SIDEBAR_WIDTH - linkLeft - 8, linkStep - 1, TRUE);
             ++row;
         }
         ShowWindow(button, visible ? SW_SHOWNA : SW_HIDE);
@@ -800,7 +800,7 @@ static RECT menu_band(int part)
     else {
         rect.top = accountHeight + SEARCH_BAR_HEIGHT;
         /* Its outer edge stays outside the visible sidebar. The program pane owns the join. */
-        rect.right = sidebarWidth + (theme ? programRightEdge : 0);
+        rect.right = SIDEBAR_WIDTH + (theme ? programRightEdge : 0);
         rect.bottom -= FOOTER_HEIGHT;
     }
     return rect;
@@ -854,7 +854,7 @@ static void paint_program_separator(HDC dc, RECT band)
     if (!saved) return;
     IntersectClipRect(dc, band.left + programLeftEdge, band.top, band.right - programRightEdge,
                       band.top + height);
-    int join = sidebar_visible() ? sidebarWidth : (band.left + band.right) / 2;
+    int join = sidebar_visible() ? SIDEBAR_WIDTH : (band.left + band.right) / 2;
     RECT left = {band.left, band.top, join, band.bottom};
     RECT right = {join, band.top, band.right, band.bottom};
     /* Luna's accent runs toward the join in ProgList and away from it in PlacesList. */
@@ -2985,11 +2985,11 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
         RECT searchBar = {0, accountHeight, rect.right, accountHeight + SEARCH_BAR_HEIGHT};
         RECT footer = menu_band(SPP_LOGOFF);
         draw_panel(dc, searchBar, SPP_PLACESLIST, COLOR_BTNFACE);
-        RECT programs = {sidebar_visible() ? sidebarWidth : 0, searchBar.bottom,
+        RECT programs = {sidebar_visible() ? SIDEBAR_WIDTH : 0, searchBar.bottom,
                          rect.right, footer.top};
         if (sidebar_visible()) {
             RECT sidebar = menu_band(SPP_PLACESLIST);
-            RECT visible = {sidebar.left, sidebar.top, sidebarWidth, sidebar.bottom};
+            RECT visible = {sidebar.left, sidebar.top, SIDEBAR_WIDTH, sidebar.bottom};
             int saved = SaveDC(dc);
             if (saved) {
                 IntersectClipRect(dc, visible.left, visible.top, visible.right, visible.bottom);
@@ -3004,13 +3004,13 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
                 if (GetWindowRect(last, &row)) {
                     MapWindowPoints(NULL, hwnd, (POINT *)&row, 2);
                     int ruleY = row.bottom + (row.bottom - row.top >= 25 ? 4 : 1);
-                    RECT rule = {max(15, programLeftEdge + 8), ruleY, sidebarWidth - 15, ruleY + 1};
+                    RECT rule = {max(15, programLeftEdge + 8), ruleY, SIDEBAR_WIDTH - 15, ruleY + 1};
                     FillRect(dc, &rule, GetSysColorBrush(COLOR_3DSHADOW));
                 }
             }
         }
         paint_program_frame(dc, programs);
-        RECT leftPane = {0, searchBar.top, sidebar_visible() ? sidebarWidth : searchBar.right,
+        RECT leftPane = {0, searchBar.top, sidebar_visible() ? SIDEBAR_WIDTH : searchBar.right,
                          sidebar_visible() ? programs.bottom : searchBar.bottom};
         if (theme) paint_outer_edge(dc, leftPane, TRUE);
         paint_program_separator(dc, searchBar);
@@ -3189,7 +3189,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
         WritePrivateProfileStringW(L"Layout", L"TileWidth", L"88", settings);
     }
     russian = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN;
-    sidebarWidth = russian ? 214 : 172;
     menuWidth = setting(L"Width", 640, 420, 1200);
     menuHeight = setting(L"Height", 530, 380, 1000);
     tileWidth = setting(L"TileWidth", 88, 64, 160);
