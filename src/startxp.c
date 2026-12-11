@@ -28,7 +28,7 @@ static const WCHAR *tr(const WCHAR *english, const WCHAR *translated)
     return russian ? translated : english;
 }
 
-enum { SEARCH = 100, VIEW, OPTIONS, PINS_TOGGLE, FOLDER_BACK, FOLDER_CLOSE, TOGGLE = WM_APP + 1, CHECK_FOREGROUND, OPEN_MENU, DISMISS_MENU };
+enum { SEARCH = 100, VIEW, OPTIONS, PINS_TOGGLE, FOLDER_BACK, FOLDER_CLOSE, TOGGLE = WM_APP + 1, CHECK_FOREGROUND, OPEN_MENU, DISMISS_MENU, SCROLL_MENU };
 enum { XP_ACCOUNT_HEIGHT = 64, ACCOUNT_FRAME_SIZE = 62, ACCOUNT_PICTURE_SIZE = 48 };
 enum { SEARCH_BAR_HEIGHT = 46, FOOTER_HEIGHT = 44, CLASSIC_EDGE = 2, PROGRAM_BOTTOM = 1 };
 enum { SYSTEM_FIRST = 300, SESSION_LOGOFF = 320, SESSION_SHUTDOWN };
@@ -1550,6 +1550,15 @@ static BOOL foreground_dismisses_menu(HWND current, HWND eventWindow)
 static LRESULT CALLBACK mouse_hook(int code, WPARAM message, LPARAM data)
 {
     if (code == HC_ACTION) {
+        if (message == WM_MOUSEWHEEL && !contextMenuOpen && IsWindowVisible(window)) {
+            const MSLLHOOKSTRUCT *wheel = (const MSLLHOOKSTRUCT *)data;
+            HWND target = WindowFromPoint(wheel->pt);
+            if (target == window || IsChild(window, target)) {
+                WPARAM delta = MAKEWPARAM(0, HIWORD(wheel->mouseData));
+                LPARAM point = MAKELPARAM(wheel->pt.x, wheel->pt.y);
+                if (PostMessageW(window, SCROLL_MENU, delta, point)) return 1;
+            }
+        }
         if (message == WM_LBUTTONUP && interceptedClick) {
             interceptedClick = FALSE;
             return 1;
@@ -3037,6 +3046,15 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
     case WM_CONTEXTMENU:
         if ((HWND)wParam == hwnd && account_context_menu(lParam)) return 0;
         break;
+    case SCROLL_MENU:
+        if (IsWindowVisible(hwnd) && !contextMenuOpen) {
+            if (IsWindowVisible(folderCard)) {
+                if (IsWindowVisible(folderList)) SendMessageW(folderList, WM_MOUSEWHEEL, wParam, lParam);
+            } else {
+                scroll_wheel(wParam);
+            }
+        }
+        return 0;
     case WM_MOUSEWHEEL:
         scroll_wheel(wParam);
         return 0;
@@ -3269,8 +3287,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
             continue;
         }
         if (message.message == WM_QUIT) break;
-        if (message.message == WM_MOUSEWHEEL && message.hwnd == search) {
-            scroll_wheel(message.wParam);
+        if (message.message == WM_MOUSEWHEEL && message.hwnd != folderList &&
+            (message.hwnd == hwnd || IsChild(hwnd, message.hwnd))) {
+            SendMessageW(hwnd, SCROLL_MENU, message.wParam, message.lParam);
             continue;
         }
         if (IsWindowVisible(hwnd) && message.message == WM_KEYDOWN &&
