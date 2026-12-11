@@ -523,10 +523,13 @@ static void cancel_shortcut_drag(HWND hwnd)
 
 enum { PINS_HEADER = -1, APPS_HEADER = -2, RESULTS_HEADER = -3, EMPTY_PINS = -4, EMPTY_RESULTS = -5 };
 
+typedef enum { NO_PREVIEW, PLAIN_PREVIEW, FRAMED_PREVIEW } PreviewStyle;
+
 typedef struct {
     RECT rect;
     int item;
-    BOOL tile, preview;
+    BOOL tile;
+    PreviewStyle preview;
     WCHAR letter;
 } Entry;
 
@@ -535,7 +538,7 @@ static size_t entryCount, entryCapacity;
 static BOOL pinOverflow;
 static int contentHeight, scrollY, selected = -1, hovered = -1, pressedEntry = -1, wheelDelta;
 
-static void add_entry(RECT rect, int item, BOOL tile, BOOL preview, WCHAR letter)
+static void add_entry(RECT rect, int item, BOOL tile, PreviewStyle preview, WCHAR letter)
 {
     if (entryCount == entryCapacity) {
         size_t next = entryCapacity ? entryCapacity * 2 : 128;
@@ -549,7 +552,8 @@ static void add_entry(RECT rect, int item, BOOL tile, BOOL preview, WCHAR letter
 
 typedef struct {
     int width, y, columns, column, rowHeight;
-    BOOL tile, preview;
+    BOOL tile;
+    PreviewStyle preview;
 } Flow;
 
 static void finish_row(Flow *flow)
@@ -562,7 +566,7 @@ static void add_band(Flow *flow, int item, int height, WCHAR letter)
 {
     finish_row(flow);
     RECT band = {16, flow->y, flow->width - 16, flow->y + height};
-    add_entry(band, item, FALSE, FALSE, letter);
+    add_entry(band, item, FALSE, NO_PREVIEW, letter);
     flow->y += height;
 }
 
@@ -636,7 +640,7 @@ static void refresh(BOOL fromTop)
     BOOL searching = query[0] != 0;
     const int width = max(64, client(content).right);
     const int columns = max(1, (width - 32) / tileWidth);
-    Flow flow = {width, 5, columns, 0, iconSize + 39, TRUE, TRUE};
+    Flow flow = {width, 5, columns, 0, iconSize + 39, TRUE, PLAIN_PREVIEW};
     entryCount = 0;
     selected = -1;
     pressedEntry = -1;
@@ -660,9 +664,9 @@ static void refresh(BOOL fromTop)
 
     add_band(&flow, searching ? RESULTS_HEADER : APPS_HEADER, 30, 0);
     flow.tile = !searching && viewMode != LIST;
-    flow.preview = !searching && viewMode == CATEGORY;
+    flow.preview = !searching && viewMode == CATEGORY ? FRAMED_PREVIEW : NO_PREVIEW;
     flow.columns = flow.tile ? columns : 1;
-    flow.rowHeight = flow.preview ? max(32, iconSize) + 45 :
+    flow.rowHeight = flow.preview == FRAMED_PREVIEW ? max(32, iconSize) + 45 :
                      flow.tile ? iconSize + 39 : 28;
 
     WCHAR currentLetter = 0;
@@ -998,9 +1002,10 @@ static void paint_entry(HDC dc, int index, RECT rect)
         int center = (rect.left + rect.right) / 2;
         int iconTop = rect.top + 4;
         int titleOffset = iconSize + 7;
-        int shown = !item ? loosePreviewCount : entry->preview ? item->previewCount : 0;
+        int shown = !item ? loosePreviewCount :
+                    entry->preview != NO_PREVIEW ? item->previewCount : 0;
         const int *icons = item ? item->preview : loosePreview;
-        if (entry->preview) {
+        if (entry->preview == FRAMED_PREVIEW) {
             int side = max(32, iconSize) + 8;
             RECT frame = {center - side / 2, rect.top + 2, center - side / 2 + side,
                           rect.top + 2 + side};
