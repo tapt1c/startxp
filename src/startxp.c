@@ -72,8 +72,8 @@ static int loosePreview[4], loosePreviewCount;
 static size_t count, capacity;
 static HWND window, search, content, view, pinsToggle, options;
 static HWND systemButtons[ARRAYSIZE(systemLinks)], logoffButton, shutdownButton;
-enum { SEARCH_LINK = 5, RUN_LINK = 6, APPWIZ_LINK = 7 };
-static HICON systemIcons[ARRAYSIZE(systemLinks)];
+enum { COMPUTER_LINK = 0, CONTROL_PANEL_LINK = 2, SEARCH_LINK = 5, RUN_LINK = 6, APPWIZ_LINK = 7 };
+static HICON systemIcons[ARRAYSIZE(systemLinks)], settingsIcon;
 static HBITMAP lunaSessionIcons, lunaAvatarFrame;
 static COLORREF placesText, groupColor, groupFrameColor;
 static HWND hoveredAction;
@@ -725,12 +725,23 @@ static BOOL sidebar_visible(void)
     return showSystemLinks && enabledSystemLinks;
 }
 
+static int footer_link_slot(int link)
+{
+    switch (link) {
+    case SEARCH_LINK: return 0;
+    case CONTROL_PANEL_LINK: return 1;
+    case COMPUTER_LINK: return 2;
+    default: return -1;
+    }
+}
+
 static void layout(void)
 {
     RECT rect = client(window);
     int width = rect.right, height = rect.bottom;
     int contentTop = accountHeight + SEARCH_BAR_HEIGHT;
-    int contentLeft = sidebar_visible() ? SIDEBAR_WIDTH + programLeftEdge : theme ? 0 : CLASSIC_EDGE;
+    BOOL sidebar = sidebar_visible();
+    int contentLeft = sidebar ? SIDEBAR_WIDTH + programLeftEdge : theme ? 0 : CLASSIC_EDGE;
     int available = height - contentTop - FOOTER_HEIGHT - 20;
     int visibleLinks = 0;
     for (size_t i = 0; i < ARRAYSIZE(systemButtons); ++i)
@@ -747,14 +758,17 @@ static void layout(void)
     BOOL showGap = (enabledSystemLinks & 3u) && (enabledSystemLinks & ~3u);
     for (size_t i = 0; i < ARRAYSIZE(systemButtons); ++i) {
         HWND button = systemButtons[i];
-        BOOL visible = showSystemLinks && (enabledSystemLinks & (1u << i));
-        if (visible) {
+        int slot = sidebar ? -1 : footer_link_slot((int)i);
+        BOOL visible = sidebar && (enabledSystemLinks & (1u << i));
+        if (slot >= 0) {
+            MoveWindow(button, 111 + slot * 32, height - 35, 29, 26, TRUE);
+        } else if (visible) {
             MoveWindow(button, linkLeft, contentTop + 10 + row * linkStep +
                        (i >= 2 && showGap ? linkGap : 0),
                        SIDEBAR_WIDTH - linkLeft - 8, linkStep - 1, TRUE);
             ++row;
         }
-        ShowWindow(button, visible ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(button, visible || slot >= 0 ? SW_SHOWNA : SW_HIDE);
     }
     MoveWindow(options, 13, height - 35, 89, 26, TRUE);
     MoveWindow(logoffButton, width - 99, height - 35, 38, 26, TRUE);
@@ -2206,6 +2220,12 @@ static void load_system_icons(void)
         if (!systemIcons[SEARCH_LINK]) ExtractIconExW(path, -23, NULL, &systemIcons[SEARCH_LINK], 1);
         if (!systemIcons[RUN_LINK]) ExtractIconExW(path, -25, NULL, &systemIcons[RUN_LINK], 1);
     }
+    if (!viewIcons[CATEGORY]) {
+        SHFILEINFOW info;
+        if (SHGetFileInfoW(L"Folder", FILE_ATTRIBUTE_DIRECTORY, &info, sizeof(info),
+                           SHGFI_USEFILEATTRIBUTES | SHGFI_ICON | SHGFI_SMALLICON))
+            viewIcons[CATEGORY] = info.hIcon;
+    }
 }
 
 static HBITMAP load_luna_bitmap(const WCHAR *name)
@@ -2293,11 +2313,12 @@ static void paint_action(const DRAWITEMSTRUCT *draw)
 {
     const BOOL power = draw->CtlID == SESSION_LOGOFF || draw->CtlID == SESSION_SHUTDOWN;
     const int link = power ? -1 : (int)draw->CtlID - SYSTEM_FIRST;
+    BOOL footerLink = !power && !sidebar_visible() && footer_link_slot(link) >= 0;
     BOOL hoveredButton = hoveredAction == draw->hwndItem;
     BOOL active = hoveredButton || (draw->itemState & (ODS_SELECTED | ODS_FOCUS));
     RECT bounds = draw->rcItem;
     HDC dc = draw->hDC;
-    int part = power ? SPP_LOGOFF : SPP_PLACESLIST;
+    int part = power || footerLink ? SPP_LOGOFF : SPP_PLACESLIST;
     COLORREF text = placesText;
     POINT origin = {0, 0};
     MapWindowPoints(draw->hwndItem, window, &origin, 1);
@@ -2325,12 +2346,14 @@ static void paint_action(const DRAWITEMSTRUCT *draw)
         FillRect(dc, &bounds, GetSysColorBrush(COLOR_HIGHLIGHT));
         text = GetSysColor(COLOR_HIGHLIGHTTEXT);
     }
-    int x = bounds.left + 7, y = (bounds.top + bounds.bottom - 16) / 2;
+    int x = footerLink ? (bounds.left + bounds.right - 16) / 2 : bounds.left + 7;
+    int y = (bounds.top + bounds.bottom - 16) / 2;
     if (systemIcons[link]) {
         DrawIconEx(dc, x, y, systemIcons[link], 16, 16, 0, NULL, DI_NORMAL);
     } else if (link != SEARCH_LINK && link != RUN_LINK) {
         DrawIconEx(dc, x, y, LoadIconW(NULL, IDI_APPLICATION), 16, 16, 0, NULL, DI_NORMAL);
     }
+    if (footerLink) return;
     WCHAR label[64];
     GetWindowTextW(draw->hwndItem, label, ARRAYSIZE(label));
     HFONT previous = SelectObject(dc, link < 2 && headingFont ? headingFont : menuFont);
@@ -2351,7 +2374,7 @@ static void load_view_icons(void)
     LRESULT viewBase = SendMessageW(toolbar, TB_LOADIMAGES, IDB_VIEW_SMALL_COLOR, (LPARAM)HINST_COMMCTRL);
     if (viewBase >= 0) {
         HIMAGELIST icons = (HIMAGELIST)SendMessageW(toolbar, TB_GETIMAGELIST, 0, 0);
-        const int indexes[] = {VIEW_LARGEICONS, VIEW_LIST, VIEW_VIEWMENU};
+        const int indexes[] = {VIEW_LARGEICONS, VIEW_LIST, VIEW_SMALLICONS};
         if (icons)
             for (size_t i = 0; i < ARRAYSIZE(indexes); ++i)
                 viewIcons[i] = ImageList_GetIcon(icons, (int)viewBase + indexes[i], ILD_TRANSPARENT);
@@ -2445,7 +2468,7 @@ static void paint_utility(const DRAWITEMSTRUCT *draw)
     BOOL hot = hoveredAction == draw->hwndItem;
     BOOL fold = draw->CtlID == PINS_TOGGLE;
     unsigned glyph = pinsExpanded ? 1 : 0;
-    HICON icon = fold ? NULL : back ? backIcon : footer ? systemIcons[2] : viewIcons[viewMode];
+    HICON icon = fold ? NULL : back ? backIcon : footer ? settingsIcon : viewIcons[viewMode];
     int iconWidth = icon ? 16 : fold && foldGlyphAvailable[glyph] ? FOLD_GLYPH_SIZE : 0;
     int gap = iconWidth ? (footer ? 4 : 5) : 0;
     WCHAR label[64];
@@ -3047,6 +3070,8 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
         DWORD length = ARRAYSIZE(accountName);
         if (!GetUserNameW(accountName, &length)) lstrcpyW(accountName, L"StartXP");
         lstrcpyW(accountDisplayName, accountName);
+        settingsIcon = LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDI_STARTXP),
+                                  IMAGE_ICON, 16, 16, LR_SHARED);
         options = control(L"BUTTON", tr(L"Settings", L"Настройки"), WS_TABSTOP | BS_OWNERDRAW, OPTIONS);
         SetWindowSubclass(options, action_hover, 1, 1);
         load_view_icons();
