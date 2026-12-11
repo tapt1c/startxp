@@ -2754,6 +2754,17 @@ static void load_user_assets(void)
     InvalidateRect(window, NULL, FALSE);
 }
 
+static BOOL open_account_task(BOOL picture)
+{
+    /* Pass the initial task through the same shell entry point used by XP Explorer. */
+    const WCHAR *command = picture ? L"nusrmgr.cpl ,initialTask=ChangePicture" :
+                                     L"nusrmgr.cpl ,initialTask=ChangeName";
+    typedef BOOL (WINAPI *RunControlPanel)(LPCWSTR, HWND);
+    HMODULE shell = GetModuleHandleW(L"shell32.dll");
+    RunControlPanel run = shell ? (RunControlPanel)(void *)GetProcAddress(shell, "SHRunControlPanel") : NULL;
+    return run ? run(command, NULL) : open_control_panel(command);
+}
+
 static BOOL account_context_menu(LPARAM position)
 {
     POINT point = {GET_X_LPARAM(position), GET_Y_LPARAM(position)};
@@ -2779,7 +2790,7 @@ static BOOL account_context_menu(LPARAM position)
         if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_PROFILE, NULL, SHGFP_TYPE_CURRENT, path)))
             opened = (INT_PTR)ShellExecuteW(NULL, L"open", path, NULL, NULL, SW_SHOWNORMAL) > 32;
     } else {
-        opened = open_control_panel(L"nusrmgr.cpl");
+        opened = open_account_task(choice == 1);
         if (opened) refreshAccountOnOpen = TRUE;
     }
     if (!opened)
