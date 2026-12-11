@@ -1,3 +1,4 @@
+#define IDI_STARTXP 101
 #define IDD_LAYOUT 201
 #define IDC_MENU_WIDTH 210
 #define IDC_MENU_HEIGHT 211

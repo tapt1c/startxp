@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include "resource.h"
+IDI_STARTXP ICON "startxp.ico"
 
 IDD_LAYOUT DIALOGEX 0, 0, 238, 229
 STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU

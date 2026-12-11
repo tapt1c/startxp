@@ -74,6 +74,8 @@ enum { FOLDER_SLIDE_TIMER = 2, FOLDER_SLIDE_MS = 165, PAGE_LIST_TOP = 77, CARD_L
 static DWORD folderSlideStarted;
 static int folderSlideWidth, folderSlideFrom, folderSlideTo;
 static BOOL folderSlideCloses;
+static HBITMAP folderSlidePrevious;
+static int folderSlidePreviousX;
 static HHOOK keyboard, mouse;
 static HANDLE inputThread, inputReady;
 static DWORD inputThreadId;
@@ -259,7 +261,7 @@ static BOOL belongs_to_folder(const Item *item, const WCHAR *folder)
                           folder, length) == CSTR_EQUAL;
 }
 
-static void show_folder(int index);
+static void show_folder(int index, int direction);
 static void close_folder(void);
 
 static void hide_menu(void)
@@ -275,13 +277,13 @@ static void hide_menu(void)
 static void launch(int index)
 {
     if (index == (int)count) {
-        show_folder(index);
+        show_folder(index, 1);
         return;
     }
     if (index < 0 || (size_t)index >= count) return;
     Item *item = &items[index];
     if (item->folder) {
-        show_folder(index);
+        show_folder(index, 1);
         return;
     }
     hide_menu();
@@ -616,7 +618,7 @@ static void layout(void)
     RECT rect = client(window);
     int width = rect.right, height = rect.bottom;
     int contentTop = accountHeight + SEARCH_BAR_HEIGHT;
-    int contentLeft = showSystemLinks ? SIDEBAR_WIDTH + programLeftEdge : 0;
+    int contentLeft = showSystemLinks ? SIDEBAR_WIDTH + programLeftEdge : theme ? 0 : CLASSIC_EDGE;
     int available = height - contentTop - FOOTER_HEIGHT - 20;
     int linkStep = max(17, min(29, available / (int)ARRAYSIZE(systemButtons)));
     int linkGap = linkStep >= 26 ? 10 : 4;
@@ -635,9 +637,9 @@ static void layout(void)
     MoveWindow(options, 13, height - 35, 89, 26, TRUE);
     MoveWindow(logoffButton, width - 275, height - 35, 91, 26, TRUE);
     MoveWindow(shutdownButton, width - 177, height - 35, 163, 26, TRUE);
-    round_window(window, cornerRadius);
+    round_window(window, theme ? cornerRadius : 0);
     refresh(FALSE);
-    if (folderCard && IsWindowVisible(folderCard)) show_folder(-1);
+    if (folderCard && IsWindowVisible(folderCard)) show_folder(-1, 0);
 }
 
 static BOOL draw_theme(HTHEME handle, HDC dc, int part, int state, const RECT *rect)
@@ -943,6 +945,24 @@ static void paint_content(HWND hwnd)
         if (GetWindowRect(folderCard, &card)) {
             MapWindowPoints(NULL, hwnd, (POINT *)&card, 2);
             ExcludeClipRect(dc, card.left, card.top, card.right, card.bottom);
+        }
+    }
+    if (folderSlidePrevious) {
+        HDC previous = CreateCompatibleDC(dc);
+        if (previous) {
+            HBITMAP old = SelectObject(previous, folderSlidePrevious);
+            if (old) {
+                BOOL painted = BitBlt(dc, folderSlidePreviousX, 0, rect.right, rect.bottom,
+                                      previous, 0, 0, SRCCOPY);
+                SelectObject(previous, old);
+                DeleteDC(previous);
+                if (painted) {
+                    EndPaint(hwnd, &paint);
+                    return;
+                }
+            } else {
+                DeleteDC(previous);
+            }
         }
     }
     HDC buffer = CreateCompatibleDC(dc);
@@ -1302,7 +1322,7 @@ static void update_catalog(void)
         BOOL found = looseFolder;
         for (size_t i = 0; i < count && !found; ++i)
             found = items[i].folder && !lstrcmpiW(items[i].relative, openFolder);
-        if (found) show_folder(-1);
+        if (found) show_folder(-1, 0);
         else close_folder();
     }
 }
@@ -1556,10 +1576,36 @@ static LRESULT CALLBACK folder_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
     return DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
-static void close_folder(void)
+static void stop_folder_slide(void)
 {
     KillTimer(window, FOLDER_SLIDE_TIMER);
     folderSlideWidth = 0;
+    if (folderSlidePrevious) {
+        DeleteObject(folderSlidePrevious);
+        folderSlidePrevious = NULL;
+    }
+}
+
+static HBITMAP capture_folder_page(void)
+{
+    RECT rect = client(folderCard);
+    HDC source = GetDC(folderCard);
+    if (!source) return NULL;
+    HDC buffer = CreateCompatibleDC(source);
+    HBITMAP image = buffer ? CreateCompatibleBitmap(source, rect.right, rect.bottom) : NULL;
+    HBITMAP old = image ? SelectObject(buffer, image) : NULL;
+    BOOL captured = old && BitBlt(buffer, 0, 0, rect.right, rect.bottom, source, 0, 0, SRCCOPY);
+    if (old) SelectObject(buffer, old);
+    if (buffer) DeleteDC(buffer);
+    ReleaseDC(folderCard, source);
+    if (captured) return image;
+    if (image) DeleteObject(image);
+    return NULL;
+}
+
+static void close_folder(void)
+{
+    stop_folder_slide();
     BOOL wasOpen = folderCard && IsWindowVisible(folderCard);
     if (folderList && GetCapture() == folderList) ReleaseCapture();
     if (folderCard) ShowWindow(folderCard, SW_HIDE);
@@ -1580,12 +1626,13 @@ static void update_folder_slide(void)
     if (elapsed < FOLDER_SLIDE_MS) {
         int position = folderSlideFrom + MulDiv(folderSlideTo - folderSlideFrom,
                                                 (int)elapsed, FOLDER_SLIDE_MS);
+        folderSlidePreviousX = position - folderSlideFrom;
         SetWindowPos(folderCard, NULL, position, 0, 0, 0,
                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE);
+        if (folderSlidePrevious) InvalidateRect(content, NULL, FALSE);
         return;
     }
-    KillTimer(window, FOLDER_SLIDE_TIMER);
-    folderSlideWidth = 0;
+    stop_folder_slide();
     if (folderSlideCloses) {
         close_folder();
         SetFocus(content);
@@ -1627,8 +1674,18 @@ static void folder_tile_label(HDC dc, const WCHAR *name, int maxWidth, WCHAR out
     lstrcpyW(output + fit, L"...");
 }
 
-static void show_folder(int index)
+static void show_folder(int index, int direction)
 {
+    BOOL nested = folderPage && IsWindowVisible(folderCard);
+    if (direction && folderSlideWidth && nested) return;
+    stop_folder_slide();
+    if (nested && direction) {
+        BOOL animate = TRUE;
+        SystemParametersInfoW(SPI_GETMENUANIMATION, 0, &animate, 0);
+        if (animate) folderSlidePrevious = capture_folder_page();
+        folderSlidePreviousX = 0;
+        if (!folderSlidePrevious) direction = 0;
+    }
     if (index >= 0) {
         looseFolder = (size_t)index == count;
         if (!looseFolder) lstrcpyW(openFolder, items[index].relative);
@@ -1642,8 +1699,6 @@ static void show_folder(int index)
     }
     const WCHAR *name = wcsrchr(openFolder, L'\\');
     lstrcpyW(folderCaption, looseFolder ? L"Other shortcuts" : name ? name + 1 : openFolder);
-    KillTimer(window, FOLDER_SLIDE_TIMER);
-    folderSlideWidth = 0;
     if (folderPage) ShowScrollBar(content, SB_VERT, FALSE);
     RECT rect = client(content);
     int width = folderPage ? rect.right : min(442, max(1, rect.right - 28));
@@ -1684,8 +1739,8 @@ static void show_folder(int index)
         width = rect.right;
         height = rect.bottom;
     }
-    BOOL animate = folderPage && index >= 0;
-    int x = folderPage ? (animate ? width : 0) : (rect.right - width) / 2;
+    BOOL animate = folderPage && direction != 0;
+    int x = folderPage ? direction * width : (rect.right - width) / 2;
     int y = folderPage ? 0 : (rect.bottom - height) / 2;
     ShowWindow(view, SW_HIDE);
     ShowWindow(pinsToggle, SW_HIDE);
@@ -1704,12 +1759,13 @@ static void show_folder(int index)
     ShowWindow(folderCard, SW_SHOWNOACTIVATE);
     InvalidateRect(content, NULL, FALSE);
     RedrawWindow(folderCard, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
-    if (animate) start_folder_slide(width, 0, FALSE);
+    if (animate) start_folder_slide(x, 0, FALSE);
     SetFocus(folderPage ? folderBack : folderClose);
 }
 
 static void parent_folder(void)
 {
+    if (folderSlideWidth) return;
     WCHAR *separator = wcsrchr(openFolder, L'\\');
     if (!separator) {
         if (folderPage) start_folder_slide(0, client(content).right, TRUE);
@@ -1720,8 +1776,7 @@ static void parent_folder(void)
         return;
     }
     *separator = 0;
-    show_folder(-1);
-    if (folderPage) start_folder_slide(-client(content).right, 0, FALSE);
+    show_folder(-1, -1);
 }
 
 static int folder_item_index(int rowIndex)
@@ -2489,6 +2544,17 @@ static void paint_account(HDC dc, int width)
 {
     RECT header = {0, 0, width, accountHeight};
     draw_panel(dc, header, SPP_USERPANE, COLOR_ACTIVECAPTION);
+    BOOL gradient = FALSE;
+    if (!theme && SystemParametersInfoW(SPI_GETGRADIENTCAPTIONS, 0, &gradient, 0) && gradient) {
+        COLORREF start = GetSysColor(COLOR_ACTIVECAPTION);
+        COLORREF end = GetSysColor(COLOR_GRADIENTACTIVECAPTION);
+        TRIVERTEX colors[] = {
+            {header.left, header.top, GetRValue(start) << 8, GetGValue(start) << 8, GetBValue(start) << 8, 0},
+            {header.right, header.bottom, GetRValue(end) << 8, GetGValue(end) << 8, GetBValue(end) << 8, 0}
+        };
+        GRADIENT_RECT fill = {0, 1};
+        GradientFill(dc, colors, ARRAYSIZE(colors), &fill, 1, GRADIENT_FILL_RECT_H);
+    }
     int frameTop = (accountHeight - ACCOUNT_FRAME_SIZE) / 2;
     RECT frame = {0, frameTop, ACCOUNT_FRAME_SIZE, frameTop + ACCOUNT_FRAME_SIZE};
     RECT picture = frame;
@@ -2518,7 +2584,8 @@ static void paint_account(HDC dc, int width)
     if (!paintedFrame) {
         RECT flat = picture;
         InflateRect(&flat, 1, 1);
-        FrameRect(dc, &flat, GetSysColorBrush(COLOR_3DSHADOW));
+        if (theme) FrameRect(dc, &flat, GetSysColorBrush(COLOR_3DSHADOW));
+        else DrawEdge(dc, &flat, EDGE_SUNKEN, BF_RECT);
     }
 
     int size = min(ACCOUNT_PICTURE_SIZE, min(picture.right - picture.left, picture.bottom - picture.top));
@@ -2669,12 +2736,19 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
         paint_program_frame(dc, programs);
         RECT leftPane = {0, searchBar.top, showSystemLinks ? SIDEBAR_WIDTH : searchBar.right,
                          showSystemLinks ? programs.bottom : searchBar.bottom};
-        paint_outer_edge(dc, leftPane, TRUE);
+        if (theme) paint_outer_edge(dc, leftPane, TRUE);
         paint_program_separator(dc, searchBar);
         paint_program_separator(dc, (RECT){0, programs.top, programs.right, programs.bottom});
         if (systemIcons[SEARCH_LINK])
             DrawIconEx(dc, 23, accountHeight + 14, systemIcons[SEARCH_LINK], 16, 16, 0, NULL, DI_NORMAL);
         draw_panel(dc, footer, SPP_LOGOFF, COLOR_BTNFACE);
+        if (!theme) {
+            RECT searchDivider = searchBar;
+            searchDivider.top = searchDivider.bottom - CLASSIC_EDGE;
+            DrawEdge(dc, &searchDivider, EDGE_ETCHED, BF_TOP);
+            DrawEdge(dc, &footer, EDGE_ETCHED, BF_TOP);
+            DrawEdge(dc, &rect, EDGE_RAISED, BF_RECT);
+        }
         EndPaint(hwnd, &paint);
         return 0;
     }
@@ -2683,6 +2757,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
     case WM_SETTINGCHANGE:
         load_theme();
         layout();
+        RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
         break;
     case WM_ACTIVATE:
         if (LOWORD(wParam) == WA_INACTIVE) {
@@ -2770,7 +2845,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
     }
     case WM_DESTROY:
         stop_shortcut_drag_image();
-        KillTimer(hwnd, FOLDER_SLIDE_TIMER);
+        stop_folder_slide();
         if (foregroundHook) UnhookWinEvent(foregroundHook);
         if (accountPicture) DeleteObject(accountPicture);
         if (lunaSessionIcons) DeleteObject(lunaSessionIcons);
@@ -2857,6 +2932,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
     cls.hInstance = instance;
     cls.hCursor = LoadCursorW(NULL, IDC_ARROW);
     cls.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    cls.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_STARTXP));
     cls.lpszClassName = L"StartXP.Launcher";
     if (!RegisterClassW(&cls)) return 1;
     HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, cls.lpszClassName, L"StartXP",
