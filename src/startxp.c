@@ -1517,7 +1517,11 @@ static void open_menu(void)
     int height = min(menuHeight, work.bottom - work.top);
     int x = work.left, y = work.bottom - height;
     if (GetWindowRect(button ? button : taskbar, &anchor)) {
-        x = max(work.left, min(anchor.left, work.right - width));
+        RECT tray;
+        /* Classic Explorer insets the button within a horizontal taskbar. */
+        BOOL alignToWorkArea = !theme && GetWindowRect(taskbar, &tray) &&
+                               tray.right - tray.left >= tray.bottom - tray.top;
+        if (!alignToWorkArea) x = max(work.left, min(anchor.left, work.right - width));
         if (anchor.top < work.top || anchor.right <= work.left || anchor.left >= work.right)
             y = max(work.top, min(anchor.top, work.bottom - height));
     }
