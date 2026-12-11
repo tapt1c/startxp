@@ -50,8 +50,8 @@ static const SystemLink systemLinks[] = {
 };
 enum { ALL_SYSTEM_LINKS = (1u << ARRAYSIZE(systemLinks)) - 1 };
 static unsigned enabledSystemLinks = ALL_SYSTEM_LINKS;
-static BOOL refreshAccountOnOpen;
-static void refresh_account(void);
+static BOOL refreshPictureOnOpen;
+static void refresh_account(BOOL refreshPicture);
 
 #define REPLAY_MARK ((ULONG_PTR)0x53545850)
 
@@ -1520,7 +1520,7 @@ static void open_menu(void)
         if (anchor.top < work.top || anchor.right <= work.left || anchor.left >= work.right)
             y = max(work.top, min(anchor.top, work.bottom - height));
     }
-    if (refreshAccountOnOpen) refresh_account();
+    refresh_account(refreshPictureOnOpen);
     openingMenu = TRUE;
     SetWindowPos(window, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
     if (GetWindowTextLengthW(search)) SetWindowTextW(search, L"");
@@ -2726,7 +2726,7 @@ static HBITMAP load_account_picture(void)
     return NULL;
 }
 
-static void refresh_account(void)
+static void refresh_account(BOOL refreshPicture)
 {
     WCHAR currentName[ARRAYSIZE(accountName)];
     DWORD length = ARRAYSIZE(currentName);
@@ -2734,11 +2734,11 @@ static void refresh_account(void)
     lstrcpyW(accountDisplayName, accountName);
     USER_INFO_10 *userInfo = NULL;
     if (NetUserGetInfo(NULL, accountName, 10, (LPBYTE *)&userInfo) == NERR_Success && userInfo) {
-        if (userInfo->usri10_full_name && userInfo->usri10_full_name[0] &&
-            lstrcmpiW(userInfo->usri10_full_name, L"%USERNAME_HEADER%"))
+        if (userInfo->usri10_full_name && userInfo->usri10_full_name[0])
             lstrcpynW(accountDisplayName, userInfo->usri10_full_name, ARRAYSIZE(accountDisplayName));
         NetApiBufferFree(userInfo);
     }
+    if (!refreshPicture) return;
     HBITMAP picture = load_account_picture();
     if (picture) {
         if (accountPicture) DeleteObject(accountPicture);
@@ -2748,7 +2748,7 @@ static void refresh_account(void)
 
 static void load_user_assets(void)
 {
-    refresh_account();
+    refresh_account(TRUE);
     load_system_icons();
     layout();
     InvalidateRect(window, NULL, FALSE);
@@ -2791,7 +2791,7 @@ static BOOL account_context_menu(LPARAM position)
             opened = (INT_PTR)ShellExecuteW(NULL, L"open", path, NULL, NULL, SW_SHOWNORMAL) > 32;
     } else {
         opened = open_account_task(choice == 1);
-        if (opened) refreshAccountOnOpen = TRUE;
+        if (opened && choice == 1) refreshPictureOnOpen = TRUE;
     }
     if (!opened)
         MessageBoxW(NULL, tr(L"Windows could not open the selected item.",
