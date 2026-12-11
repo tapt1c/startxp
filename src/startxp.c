@@ -20,7 +20,7 @@
 #include <stdlib.h>
 #include <wchar.h>
 
-enum { SEARCH = 100, VIEW, OPTIONS, PINS_TOGGLE, FOLDER_BACK, FOLDER_CLOSE, TOGGLE = WM_APP + 1, CHECK_FOREGROUND, NATIVE_SHOWN, OPEN_MENU, DISMISS_MENU, SYNC_START_BUTTON };
+enum { SEARCH = 100, VIEW, OPTIONS, PINS_TOGGLE, FOLDER_BACK, FOLDER_CLOSE, TOGGLE = WM_APP + 1, CHECK_FOREGROUND, NATIVE_SHOWN, OPEN_MENU, DISMISS_MENU };
 enum { XP_ACCOUNT_HEIGHT = 64, ACCOUNT_FRAME_SIZE = 62, ACCOUNT_PICTURE_SIZE = 48 };
 enum { SEARCH_BAR_HEIGHT = 46, FOOTER_HEIGHT = 44, SIDEBAR_WIDTH = 155, CLASSIC_EDGE = 2, PROGRAM_BOTTOM = 1 };
 enum { SYSTEM_FIRST = 300, SESSION_LOGOFF = 320, SESSION_SHUTDOWN };
@@ -84,10 +84,9 @@ static BOOL buttonWatchAttempted;
 static HWINEVENTHOOK foregroundHook, nativeShowHook;
 static HWND nativeMenu, passiveForeground;
 static BOOL openingMenu;
-enum { NATIVE_RECOVERY_TIMER = 1, NATIVE_RECOVERY_TICK = 25,
-       NATIVE_RETRY_DELAY = 125, NATIVE_QUIET_TIME = 250, NATIVE_RECOVERY_TIMEOUT = 1000 };
-static DWORD nativeStarted, nativeDismissedAt, nativeQuietSince;
-static BOOL nativeDismissRetried, nativeQuiet;
+static int nativeMenuChecks;
+static DWORD lastNativeRecovery;
+static BOOL recoveredNative;
 static HIMAGELIST largeIcons, smallIcons;
 static WCHAR settings[MAX_PATH];
 enum { GRID, LIST, CATEGORY };
@@ -277,12 +276,7 @@ static void hide_menu(void)
     if (captured && (captured == content || captured == folderList))
         ReleaseCapture();
     passiveForeground = NULL;
-    RECT exposed;
-    if (IsWindowVisible(window) && GetWindowRect(window, &exposed)) {
-        ShowWindow(window, SW_HIDE);
-        RedrawWindow(GetDesktopWindow(), &exposed, NULL,
-                     RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
-    }
+    ShowWindow(window, SW_HIDE);
     close_folder();
 }
 
@@ -1262,7 +1256,7 @@ static HWND start_button(HWND taskbar)
     return shellPid == buttonPid && IsWindowVisible(button) ? button : NULL;
 }
 
-static HWND visible_native_start(void);
+static BOOL is_native_start(HWND hwnd);
 
 static BOOL set_explorer_pressed(HWND button, BOOL pressed)
 {
@@ -1287,7 +1281,7 @@ static int watch_explorer_button(const WCHAR *arguments)
     HANDLE event = (HANDLE)(ULONG_PTR)eventValue;
     if (WaitForSingleObject(process, INFINITE) == WAIT_OBJECT_0 &&
         WaitForSingleObject(event, 0) == WAIT_OBJECT_0 &&
-        !visible_native_start()) {
+        !is_native_start(FindWindowW(L"DV2ControlHost", NULL))) {
         HWND button = start_button(FindWindowW(L"Shell_TrayWnd", NULL));
         if (button && !set_explorer_pressed(button, FALSE))
             SendNotifyMessageW(button, BM_SETSTATE, FALSE, 0);
@@ -1334,7 +1328,7 @@ static void sync_start_button(BOOL open)
     HWND button = start_button(FindWindowW(L"Shell_TrayWnd", NULL));
     if (explorerPressedButton && (!open || button != explorerPressedButton)) {
         if (button != explorerPressedButton ||
-            visible_native_start() ||
+            is_native_start(FindWindowW(L"DV2ControlHost", NULL)) ||
             set_explorer_pressed(explorerPressedButton, FALSE)) {
             if (buttonWatchEvent) ResetEvent(buttonWatchEvent);
         } else {
@@ -1429,7 +1423,7 @@ static BOOL is_native_start(HWND hwnd)
 {
     WCHAR name[32];
     if (!hwnd || !GetClassNameW(hwnd, name, ARRAYSIZE(name)) ||
-        lstrcmpiW(name, L"DV2ControlHost") || !IsWindowVisible(hwnd))
+        lstrcmpW(name, L"DV2ControlHost") || !IsWindowVisible(hwnd))
         return FALSE;
     HWND taskbar = FindWindowW(L"Shell_TrayWnd", NULL);
     if (!taskbar) return FALSE;
@@ -1439,92 +1433,27 @@ static BOOL is_native_start(HWND hwnd)
     return shellPid && shellPid == windowPid;
 }
 
-static HWND visible_native_start(void)
+static void replace_native_start(HWND hwnd)
 {
-    HWND foreground = GetForegroundWindow();
-    if (is_native_start(foreground)) return foreground;
-    for (HWND hwnd = NULL; (hwnd = FindWindowExW(NULL, hwnd, L"DV2ControlHost", NULL));) {
-        if (is_native_start(hwnd)) return hwnd;
-    }
-    return NULL;
-}
-
-static INPUT key_input(DWORD vk, DWORD scan, DWORD flags);
-
-static void cancel_native_start(HWND hwnd)
-{
-    if (!is_native_start(hwnd)) return;
-    PostMessageW(hwnd, WM_CANCELMODE, 0, 0);
-
-    HWND foreground = GetForegroundWindow();
-    if (foreground == hwnd || (foreground && GetAncestor(foreground, GA_ROOTOWNER) == hwnd)) {
-        /* Let Explorer process Escape through its real input queue, including its menu loop. */
-        INPUT escape[] = {
-            key_input(VK_ESCAPE, 0, 0),
-            key_input(VK_ESCAPE, 0, KEYEVENTF_KEYUP)
-        };
-        if (SendInput(ARRAYSIZE(escape), escape, sizeof(INPUT)) == ARRAYSIZE(escape)) return;
-    }
-
+    if (settingsOpen || !is_native_start(hwnd) || nativeMenu == hwnd) return;
+    if (contextMenuOpen) EndMenu();
+    hide_menu();
+    DWORD now = GetTickCount();
+    if (recoveredNative && now - lastNativeRecovery < 350) return;
+    recoveredNative = TRUE;
+    lastNativeRecovery = now;
+    HWND focus = hwnd;
     GUITHREADINFO state = {0};
     state.cbSize = sizeof(state);
-    HWND focus = hwnd;
     if (GetGUIThreadInfo(GetWindowThreadProcessId(hwnd, NULL), &state) &&
         (state.hwndFocus == hwnd || IsChild(hwnd, state.hwndFocus)))
         focus = state.hwndFocus;
+    PostMessageW(hwnd, WM_CANCELMODE, 0, 0);
     PostMessageW(focus, WM_KEYDOWN, VK_ESCAPE, 1);
     PostMessageW(focus, WM_KEYUP, VK_ESCAPE, (LPARAM)0xc0000001);
-}
-
-static void replace_native_start(HWND hwnd)
-{
-    if (settingsOpen || !is_native_start(hwnd)) return;
-    if (contextMenuOpen) EndMenu();
-    if (IsWindowVisible(window)) hide_menu();
-    nativeQuiet = FALSE;
-    if (nativeMenu == hwnd) return;
-
-    DWORD now = GetTickCount();
-    if (!nativeMenu) {
-        if (!SetTimer(window, NATIVE_RECOVERY_TIMER, NATIVE_RECOVERY_TICK, NULL)) return;
-        nativeStarted = now;
-    }
     nativeMenu = hwnd;
-    nativeDismissedAt = now;
-    nativeDismissRetried = FALSE;
-    cancel_native_start(hwnd);
-}
-
-static void open_menu(void);
-
-static void update_native_recovery(void)
-{
-    DWORD now = GetTickCount();
-    HWND stock = visible_native_start();
-    if (stock) {
-        nativeQuiet = FALSE;
-        if (now - nativeStarted >= NATIVE_RECOVERY_TIMEOUT) {
-            nativeMenu = NULL;
-            KillTimer(window, NATIVE_RECOVERY_TIMER);
-            return;
-        }
-        if (stock != nativeMenu)
-            replace_native_start(stock);
-        else if (!nativeDismissRetried && now - nativeDismissedAt >= NATIVE_RETRY_DELAY) {
-            nativeDismissRetried = TRUE;
-            cancel_native_start(stock);
-        }
-        return;
-    }
-    if (!nativeQuiet) {
-        nativeQuiet = TRUE;
-        nativeQuietSince = now;
-        return;
-    }
-    if (now - nativeQuietSince < NATIVE_QUIET_TIME) return;
-    nativeMenu = NULL;
-    KillTimer(window, NATIVE_RECOVERY_TIMER);
-    open_menu();
+    nativeMenuChecks = 0;
+    if (!SetTimer(window, 1, 30, NULL)) nativeMenu = NULL;
 }
 
 static void CALLBACK observe_foreground(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
@@ -1544,10 +1473,13 @@ static void CALLBACK observe_foreground(HWINEVENTHOOK hook, DWORD event, HWND hw
 static void open_menu(void)
 {
     if (contextMenuOpen || nativeMenu || settingsOpen || IsWindowVisible(window)) return;
-    HWND stock = integrationEnabled ? visible_native_start() : NULL;
-    if (stock) {
-        replace_native_start(stock);
-        return;
+    HWND foreground = GetForegroundWindow();
+    if (foregroundHook || nativeShowHook) {
+        HWND stock = is_native_start(foreground) ? foreground : FindWindowW(L"DV2ControlHost", NULL);
+        if (is_native_start(stock)) {
+            replace_native_start(stock);
+            return;
+        }
     }
     HWND taskbar = FindWindowW(L"Shell_TrayWnd", NULL);
     HWND button = start_button(taskbar);
@@ -1569,19 +1501,13 @@ static void open_menu(void)
     SetWindowPos(window, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
     if (GetWindowTextLengthW(search)) SetWindowTextW(search, L"");
     set_scroll(0);
-    stock = integrationEnabled ? visible_native_start() : NULL;
-    if (stock) {
-        openingMenu = FALSE;
-        replace_native_start(stock);
-        return;
-    }
     ShowWindow(window, SW_SHOWNOACTIVATE);
-    RedrawWindow(window, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     SetForegroundWindow(window);
     HWND current = GetForegroundWindow();
     passiveForeground = current == window ? NULL : current;
     if (current == window) SetFocus(search);
     openingMenu = FALSE;
+    RedrawWindow(window, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
 static void toggle_menu(void)
@@ -2891,11 +2817,8 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
         if (IsWindowVisible(hwnd)) sync_start_button(TRUE);
         break;
     case WM_SHOWWINDOW:
-        if (integrationEnabled) PostMessageW(hwnd, SYNC_START_BUTTON, 0, 0);
+        sync_start_button(wParam != 0);
         break;
-    case SYNC_START_BUTTON:
-        sync_start_button(IsWindowVisible(hwnd));
-        return 0;
     case WM_ACTIVATE:
         if (LOWORD(wParam) == WA_INACTIVE) {
             if (!openingMenu && !contextMenuOpen && !IsChild(hwnd, (HWND)lParam))
@@ -2923,8 +2846,14 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
             update_folder_slide();
             return 0;
         }
-        if (wParam == NATIVE_RECOVERY_TIMER) {
-            if (nativeMenu) update_native_recovery();
+        if (wParam == 1) {
+            if (is_native_start(nativeMenu)) {
+                if (++nativeMenuChecks < 5) return 0;
+            }
+            BOOL closed = !is_native_start(nativeMenu);
+            nativeMenu = NULL;
+            KillTimer(hwnd, 1);
+            if (closed) open_menu();
             return 0;
         }
         break;
@@ -2993,7 +2922,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
         stop_shortcut_drag_image();
         sync_start_button(FALSE);
         if (buttonWatchEvent) CloseHandle(buttonWatchEvent);
-        KillTimer(hwnd, NATIVE_RECOVERY_TIMER);
+        KillTimer(hwnd, 1);
         KillTimer(hwnd, FOLDER_SLIDE_TIMER);
         if (foregroundHook) UnhookWinEvent(foregroundHook);
         if (nativeShowHook) UnhookWinEvent(nativeShowHook);
@@ -3107,8 +3036,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
         nativeShowHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW,
                                          NULL, observe_foreground, 0, 0,
                                          WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-        HWND stock = startup ? visible_native_start() : NULL;
-        if (stock) replace_native_start(stock);
+        HWND stock = FindWindowW(L"DV2ControlHost", NULL);
+        if (startup && is_native_start(stock)) replace_native_start(stock);
         if ((!keyboard || !mouse) && !startup)
             MessageBoxW(hwnd, L"Some Start inputs could not be hooked. Use Ctrl+Shift+Space.",
                         L"StartXP", MB_ICONWARNING);
