@@ -731,6 +731,7 @@ static int footer_link_slot(int link)
     case SEARCH_LINK: return 0;
     case CONTROL_PANEL_LINK: return 1;
     case COMPUTER_LINK: return 2;
+    case RUN_LINK: return 3;
     default: return -1;
     }
 }
