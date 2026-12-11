@@ -84,7 +84,8 @@ static HWND folderCard, folderList, folderBack, folderClose;
 static WCHAR folderCaption[MAX_PATH];
 static int folderIcon = -1;
 static BOOL folderEmpty;
-enum { FOLDER_SLIDE_TIMER = 2, FOLDER_SLIDE_MS = 165, PAGE_LIST_TOP = 77, CARD_LIST_TOP = 46 };
+enum { FOLDER_SLIDE_TIMER = 2, FOLDER_SLIDE_MS = 165, PAGE_LIST_TOP = 77, CARD_CAPTION = 31, CARD_LIST_TOP = 40,
+       CARD_CLOSE_WIDTH = 72, CARD_INSET = 12, CARD_MARGIN = 14, CARD_FOOTER = 36 };
 static DWORD folderSlideStarted;
 static int folderSlideWidth, folderSlideFrom, folderSlideTo;
 static BOOL folderSlideCloses;
@@ -104,7 +105,7 @@ static BOOL pinsExpanded = TRUE;
 static BOOL interceptedClick, interceptedEscape, winForwarded, contextMenuOpen;
 static DWORD pendingWin;
 static int menuWidth, menuHeight, tileWidth, iconSize, pinnedHeight, cornerRadius;
-static HTHEME theme, explorerTheme;
+static HTHEME theme, explorerTheme, folderWindowTheme;
 static HICON viewIcons[3], backIcon;
 enum { FOLD_GLYPH_SIZE = 11 };
 static WORD foldGlyph[2][FOLD_GLYPH_SIZE];
@@ -1687,25 +1688,52 @@ static LRESULT CALLBACK folder_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
         HDC dc = BeginPaint(hwnd, &paint);
         RECT rect = client(hwnd);
         FillRect(dc, &rect, GetSysColorBrush(COLOR_WINDOW));
-        int titleTop = folderPage ? 34 : 1;
-        int titleBottom = folderPage ? 68 : 38;
-        RECT titleBand = {1, titleTop, rect.right - 1, titleBottom};
+        int titleTop = folderPage ? 34 : 0;
+        int titleBottom = folderPage ? 68 : CARD_CAPTION;
+        COLORREF titleColor = GetSysColor(folderPage ? COLOR_WINDOWTEXT : COLOR_CAPTIONTEXT);
         if (!folderPage) {
-            draw_panel(dc, titleBand, SPP_USERPANE, COLOR_ACTIVECAPTION);
-            FrameRect(dc, &rect, GetSysColorBrush(COLOR_3DSHADOW));
+            RECT caption = {0, 0, rect.right, CARD_CAPTION};
+            RECT left = {0, CARD_CAPTION, 3, rect.bottom};
+            RECT right = {rect.right - 3, CARD_CAPTION, rect.right, rect.bottom};
+            RECT bottom = {0, rect.bottom - 3, rect.right, rect.bottom};
+            FillRect(dc, &caption, GetSysColorBrush(COLOR_ACTIVECAPTION));
+            BOOL themed = draw_theme(folderWindowTheme, dc, WP_SMALLCAPTION, CS_ACTIVE, &caption);
+            if (themed) {
+                FillRect(dc, &left, GetSysColorBrush(COLOR_ACTIVEBORDER));
+                FillRect(dc, &right, GetSysColorBrush(COLOR_ACTIVEBORDER));
+                FillRect(dc, &bottom, GetSysColorBrush(COLOR_ACTIVEBORDER));
+                draw_theme(folderWindowTheme, dc, WP_SMALLFRAMELEFT, FS_ACTIVE, &left);
+                draw_theme(folderWindowTheme, dc, WP_SMALLFRAMERIGHT, FS_ACTIVE, &right);
+                draw_theme(folderWindowTheme, dc, WP_SMALLFRAMEBOTTOM, FS_ACTIVE, &bottom);
+                COLORREF themedText;
+                if (SUCCEEDED(GetThemeColor(folderWindowTheme, WP_SMALLCAPTION, CS_ACTIVE,
+                                             TMT_TEXTCOLOR, &themedText)))
+                    titleColor = themedText;
+            } else {
+                DrawEdge(dc, &rect, EDGE_RAISED, BF_RECT);
+            }
+            if (IsWindowVisible(folderBack)) {
+                RECT footer = {3, rect.bottom - CARD_FOOTER, rect.right - 3, rect.bottom - 3};
+                FillRect(dc, &footer, GetSysColorBrush(COLOR_BTNFACE));
+                DrawEdge(dc, &footer, EDGE_ETCHED, BF_TOP);
+            }
+        } else {
+            RECT rule = {14, titleBottom, rect.right - 14, titleBottom + 1};
+            FillRect(dc, &rule, GetSysColorBrush(COLOR_3DSHADOW));
         }
-        RECT rule = {folderPage ? 14 : 1, titleBottom, rect.right - (folderPage ? 14 : 1), titleBottom + 1};
-        FillRect(dc, &rule, GetSysColorBrush(COLOR_3DSHADOW));
         if (folderIcon >= 0)
             ImageList_Draw(smallIcons, folderIcon, dc, 14, (titleTop + titleBottom - 16) / 2, ILD_TRANSPARENT);
-        RECT title = {folderIcon >= 0 ? 37 : 14, titleTop, rect.right - (folderPage ? 14 : 67), titleBottom};
-        HFONT oldFont = SelectObject(dc, folderFont ? folderFont : menuFont);
+        RECT title = {folderIcon >= 0 ? 37 : 14, titleTop,
+                      rect.right - (folderPage ? 14 : CARD_CLOSE_WIDTH + 18), titleBottom};
+        HFONT titleFont = folderPage ? folderFont : headingFont;
+        HFONT oldFont = SelectObject(dc, titleFont ? titleFont : menuFont);
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, folderPage ? GetSysColor(COLOR_WINDOWTEXT) : panel_text(SPP_USERPANE, COLOR_BTNTEXT));
+        SetTextColor(dc, titleColor);
         DrawTextW(dc, folderCaption, -1, &title,
                   DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (folderEmpty) {
-            RECT empty = {14, titleBottom + 5, rect.right - 14, rect.bottom - 12};
+            int bottom = !folderPage && IsWindowVisible(folderBack) ? CARD_FOOTER : CARD_INSET;
+            RECT empty = {14, titleBottom + 5, rect.right - 14, rect.bottom - bottom};
             SelectObject(dc, menuFont);
             SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
             DrawTextW(dc, tr(L"No shortcuts", L"Нет ярлыков"), -1, &empty, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
@@ -1842,11 +1870,12 @@ static void show_folder(int index, int direction)
     lstrcpyW(folderCaption, looseFolder ? tr(L"Other shortcuts", L"Другие ярлыки") : name ? name + 1 : openFolder);
     if (folderPage) ShowScrollBar(content, SB_VERT, FALSE);
     RECT rect = client(content);
-    int width = folderPage ? rect.right : min(442, max(1, rect.right - 28));
-    int usableWidth = max(1, width - 28 - GetSystemMetrics(SM_CXVSCROLL));
+    int width = folderPage ? rect.right : min(442, max(1, rect.right - 2 * CARD_MARGIN));
+    int rowHeight = iconSize + (folderPage ? 42 : 34);
+    int usableWidth = max(1, width - 2 * CARD_INSET - 4 - GetSystemMetrics(SM_CXVSCROLL));
     int columns = max(1, usableWidth / max(tileWidth, 76));
     int columnWidth = max(1, usableWidth / columns);
-    ListView_SetIconSpacing(folderList, columnWidth, iconSize + 42);
+    ListView_SetIconSpacing(folderList, columnWidth, rowHeight);
     HDC labels = GetDC(folderList);
     HFONT previousFont = labels ? SelectObject(labels, menuFont) : NULL;
     SendMessageW(folderList, WM_SETREDRAW, FALSE, 0);
@@ -1874,27 +1903,25 @@ static void show_folder(int index, int direction)
     if (!folderEmpty)
         ListView_SetItemState(folderList, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
     int rows = max(1, (ListView_GetItemCount(folderList) + columns - 1) / columns);
-    int height = min(max(1, rect.bottom - 24), 61 + min(4, rows) * (iconSize + 42));
     BOOL hasParent = name && !looseFolder;
-    if (hasParent) height = min(max(1, rect.bottom - 24), height + 29);
-    if (folderPage) {
-        width = rect.right;
-        height = rect.bottom;
-    }
+    int listTop = folderPage ? PAGE_LIST_TOP : CARD_LIST_TOP;
+    int listBottom = !folderPage && hasParent ? CARD_FOOTER : CARD_INSET;
+    int bodyHeight = folderEmpty ? 44 : min(4, rows) * rowHeight + 4;
+    int height = folderPage ? rect.bottom :
+                 min(max(1, rect.bottom - 2 * CARD_MARGIN), listTop + bodyHeight + listBottom);
     BOOL animate = folderPage && direction != 0;
     int x = folderPage ? direction * width : (rect.right - width) / 2;
     int y = folderPage ? 0 : (rect.bottom - height) / 2;
     ShowWindow(view, SW_HIDE);
     ShowWindow(pinsToggle, SW_HIDE);
     SetWindowPos(folderCard, HWND_TOP, x, y, width, height, SWP_NOACTIVATE | SWP_NOREDRAW);
-    MoveWindow(folderClose, width - 58, 7, 48, 24, TRUE);
-    MoveWindow(folderBack, 12, folderPage ? 7 : height - 29, 72, 22, TRUE);
+    MoveWindow(folderClose, width - CARD_CLOSE_WIDTH - 8, 4, CARD_CLOSE_WIDTH, 23, TRUE);
+    MoveWindow(folderBack, CARD_INSET, folderPage ? 7 : height - 29, 72, 22, TRUE);
 
     ShowWindow(folderClose, folderPage ? SW_HIDE : SW_SHOWNA);
     ShowWindow(folderBack, folderPage || hasParent ? SW_SHOWNA : SW_HIDE);
-    int listTop = folderPage ? PAGE_LIST_TOP : CARD_LIST_TOP;
-    int listBottom = !folderPage && hasParent ? 33 : 11;
-    MoveWindow(folderList, 12, listTop, max(1, width - 24), max(1, height - listTop - listBottom), TRUE);
+    MoveWindow(folderList, CARD_INSET, listTop, max(1, width - 2 * CARD_INSET),
+               max(1, height - listTop - listBottom), TRUE);
     ListView_Arrange(folderList, LVA_DEFAULT);
     SendMessageW(folderList, WM_SETREDRAW, TRUE, 0);
     ShowWindow(folderList, folderEmpty ? SW_HIDE : SW_SHOWNA);
@@ -2405,6 +2432,7 @@ static void close_theme(void)
 {
     if (theme) CloseThemeData(theme);
     if (explorerTheme) CloseThemeData(explorerTheme);
+    if (folderWindowTheme) CloseThemeData(folderWindowTheme);
     if (ownsMenuFont) DeleteObject(menuFont);
     if (headingFont) DeleteObject(headingFont);
     if (folderFont) DeleteObject(folderFont);
@@ -2417,6 +2445,7 @@ static void load_theme(void)
     ++themeRevision;
     theme = OpenThemeData(window, L"StartPanel");
     explorerTheme = OpenThemeData(content, L"ExplorerBar");
+    folderWindowTheme = OpenThemeData(folderCard, L"Window");
     load_fold_glyphs();
     accountHeight = XP_ACCOUNT_HEIGHT;
     RECT nativeHeader;
@@ -2703,10 +2732,11 @@ static LRESULT CALLBACK search_cue(HWND hwnd, UINT message, WPARAM wParam, LPARA
         if (dc) {
             HFONT oldFont = SelectObject(dc, menuFont);
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
+            SetTextColor(dc, mix_colors(GetSysColor(COLOR_WINDOWTEXT), GetSysColor(COLOR_WINDOW), 35));
             RECT rect = client(hwnd);
-            rect.left += 3;
-            DrawTextW(dc, tr(L"Search programs", L"Поиск программ"), -1, &rect, DT_SINGLELINE | DT_VCENTER);
+            SendMessageW(hwnd, EM_GETRECT, 0, (LPARAM)&rect);
+            DrawTextW(dc, tr(L"Search programs", L"Поиск программ"), -1, &rect,
+                      DT_SINGLELINE | DT_TOP | DT_NOPREFIX | DT_END_ELLIPSIS);
             SelectObject(dc, oldFont);
             ReleaseDC(hwnd, dc);
         }
@@ -2926,8 +2956,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
                                  GetModuleHandleW(NULL), NULL);
         SendMessageW(search, EM_SETLIMITTEXT, MAX_PATH - 1, 0);
         SendMessageW(search, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(3, 3));
-        if (!SendMessageW(search, EM_SETCUEBANNER, TRUE, (LPARAM)tr(L"Search programs", L"Поиск программ")))
-            SetWindowSubclass(search, search_cue, 1, 0);
+        SetWindowSubclass(search, search_cue, 1, 0);
         content = CreateWindowExW(WS_EX_CONTROLPARENT, L"StartXP.Content", NULL,
                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WS_CLIPCHILDREN,
                                  0, 0, 0, 0, hwnd, NULL, GetModuleHandleW(NULL), NULL);
