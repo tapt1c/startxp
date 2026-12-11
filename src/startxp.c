@@ -635,8 +635,8 @@ static void layout(void)
         ShowWindow(button, showSystemLinks ? SW_SHOWNA : SW_HIDE);
     }
     MoveWindow(options, 13, height - 35, 89, 26, TRUE);
-    MoveWindow(logoffButton, width - 275, height - 35, 91, 26, TRUE);
-    MoveWindow(shutdownButton, width - 177, height - 35, 163, 26, TRUE);
+    MoveWindow(logoffButton, width - 99, height - 35, 38, 26, TRUE);
+    MoveWindow(shutdownButton, width - 53, height - 35, 38, 26, TRUE);
     round_window(window, theme ? cornerRadius : 0);
     refresh(FALSE);
     if (folderCard && IsWindowVisible(folderCard)) show_folder(-1, 0);
@@ -1933,10 +1933,15 @@ static void session_action(BOOL logoff)
             MessageBoxW(NULL, L"Could not open the Windows power dialog.", L"StartXP", MB_ICONERROR);
         return;
     }
-    if (MessageBoxW(NULL, L"Log off this Windows session?", L"Log Off Windows",
-                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES &&
-        !ExitWindowsEx(EWX_LOGOFF, 0))
-        MessageBoxW(NULL, L"Windows could not log off this session.", L"StartXP", MB_ICONERROR);
+    /* Windows XP's shell selects the dialog and available actions for this session. */
+    typedef int (WINAPI *LogoffDialog)(HWND);
+    HMODULE shell = GetModuleHandleW(L"shell32.dll");
+    LogoffDialog showLogoff = shell ?
+        (LogoffDialog)(void *)GetProcAddress(shell, MAKEINTRESOURCEA(54)) : NULL;
+    if (showLogoff)
+        showLogoff(NULL);
+    else
+        MessageBoxW(NULL, L"Could not open the Windows logoff dialog.", L"StartXP", MB_ICONERROR);
 }
 
 static void load_system_icons(void)
@@ -1981,7 +1986,7 @@ static BOOL session_strip(SIZE strip, int *cell)
     return TRUE;
 }
 
-static int paint_session_icon(HDC dc, int x, RECT row, BOOL logoff, BOOL active)
+static void paint_session_icon(HDC dc, RECT row, BOOL logoff, BOOL active)
 {
     int index = logoff ? 1 : 2;
     int state = active && theme && IsThemePartDefined(theme, SPP_LOGOFFBUTTONS, SPLS_HOT) ?
@@ -1990,31 +1995,31 @@ static int paint_session_icon(HDC dc, int x, RECT row, BOOL logoff, BOOL active)
     int cell;
     if (theme && SUCCEEDED(GetThemePartSize(theme, dc, SPP_LOGOFFBUTTONS, state, NULL, TS_TRUE, &strip)) &&
         session_strip(strip, &cell)) {
+        int x = (row.left + row.right - cell) / 2;
         int y = (row.top + row.bottom - strip.cy) / 2;
         RECT clip = {x, y, x + cell, y + strip.cy};
         RECT image = {x - cell * index, y, x - cell * index + strip.cx, y + strip.cy};
         if (SUCCEEDED(DrawThemeBackground(theme, dc, SPP_LOGOFFBUTTONS, state, &image, &clip)))
-            return cell;
+            return;
     }
 
     BITMAP bitmap;
     if (!lunaSessionIcons || !GetObjectW(lunaSessionIcons, sizeof(bitmap), &bitmap) ||
         !session_strip((SIZE){bitmap.bmWidth, bitmap.bmHeight}, &cell))
-        return 0;
+        return;
 
     HDC source = CreateCompatibleDC(dc);
-    if (!source) return 0;
+    if (!source) return;
     HBITMAP previous = SelectObject(source, lunaSessionIcons);
-    BOOL painted = FALSE;
     if (previous) {
+        int x = (row.left + row.right - cell) / 2;
         int y = (row.top + row.bottom - bitmap.bmHeight) / 2;
         COLORREF transparent = GetPixel(source, 0, 0);
-        painted = TransparentBlt(dc, x, y, cell, bitmap.bmHeight,
-                                 source, cell * index, 0, cell, bitmap.bmHeight, transparent);
+        TransparentBlt(dc, x, y, cell, bitmap.bmHeight,
+                       source, cell * index, 0, cell, bitmap.bmHeight, transparent);
         SelectObject(source, previous);
     }
     DeleteDC(source);
-    return painted ? cell : 0;
 }
 
 static LRESULT CALLBACK action_hover(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
@@ -2048,7 +2053,7 @@ static void paint_action(const DRAWITEMSTRUCT *draw)
     RECT bounds = draw->rcItem;
     HDC dc = draw->hDC;
     int part = power ? SPP_LOGOFF : SPP_PLACESLIST;
-    COLORREF text = power ? panel_text(part, COLOR_BTNTEXT) : placesText;
+    COLORREF text = placesText;
     POINT origin = {0, 0};
     MapWindowPoints(draw->hwndItem, window, &origin, 1);
     RECT band = menu_band(part);
@@ -2061,38 +2066,34 @@ static void paint_action(const DRAWITEMSTRUCT *draw)
     } else {
         FillRect(dc, &bounds, GetSysColorBrush(COLOR_BTNFACE));
     }
-    if (active && !power) {
+    if (power) {
+        BOOL highlighted = hoveredButton || (draw->itemState & (ODS_HOTLIGHT | ODS_SELECTED));
+        paint_session_icon(dc, bounds, draw->CtlID == SESSION_LOGOFF, highlighted);
+        if ((draw->itemState & ODS_FOCUS) && !(draw->itemState & ODS_NOFOCUSRECT) &&
+            !(SendMessageW(draw->hwndItem, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) {
+            InflateRect(&bounds, -2, -1);
+            DrawFocusRect(dc, &bounds);
+        }
+        return;
+    }
+    if (active) {
         FillRect(dc, &bounds, GetSysColorBrush(COLOR_HIGHLIGHT));
         text = GetSysColor(COLOR_HIGHLIGHTTEXT);
     }
     int x = bounds.left + 7, y = (bounds.top + bounds.bottom - 16) / 2;
-    int iconWidth = 19;
-    if (power) {
-        BOOL highlighted = hoveredButton || (draw->itemState & (ODS_HOTLIGHT | ODS_SELECTED));
-        iconWidth = paint_session_icon(dc, x, bounds, draw->CtlID == SESSION_LOGOFF, highlighted);
-    } else if (systemIcons[link]) {
+    if (systemIcons[link]) {
         DrawIconEx(dc, x, y, systemIcons[link], 16, 16, 0, NULL, DI_NORMAL);
     } else if (link != SEARCH_LINK && link != RUN_LINK) {
         DrawIconEx(dc, x, y, LoadIconW(NULL, IDI_APPLICATION), 16, 16, 0, NULL, DI_NORMAL);
     }
     WCHAR label[64];
     GetWindowTextW(draw->hwndItem, label, ARRAYSIZE(label));
-    HFONT previous = SelectObject(dc, !power && link < 2 && headingFont ? headingFont : menuFont);
+    HFONT previous = SelectObject(dc, link < 2 && headingFont ? headingFont : menuFont);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, text);
-    bounds.left += 10 + iconWidth;
+    bounds.left += 29;
     bounds.right -= 3;
     DrawTextW(dc, label, -1, &bounds, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-    if (power && (draw->itemState & ODS_FOCUS) && !(draw->itemState & ODS_NOFOCUSRECT) &&
-        !(SendMessageW(draw->hwndItem, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) {
-        SIZE size;
-        if (GetTextExtentPoint32W(dc, label, lstrlenW(label), &size)) {
-            int top = (bounds.top + bounds.bottom - size.cy) / 2;
-            RECT focus = {bounds.left - 1, top - 1, min(bounds.right, bounds.left + size.cx + 1),
-                          top + size.cy + 1};
-            DrawFocusRect(dc, &focus);
-        }
-    }
     SelectObject(dc, previous);
 }
 
