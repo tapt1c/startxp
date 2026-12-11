@@ -20,7 +20,7 @@
 #include <stdlib.h>
 #include <wchar.h>
 
-static BOOL russian;
+static BOOL russian, seedDefaultPins;
 enum { SIDEBAR_WIDTH = 172 };
 
 static const WCHAR *tr(const WCHAR *english, const WCHAR *translated)
@@ -125,9 +125,9 @@ static int setting(const WCHAR *name, int fallback, int low, int high)
     return max(low, min(high, value));
 }
 
-static void save_pin(const Item *item)
+static BOOL save_pin(const Item *item)
 {
-    WritePrivateProfileStringW(L"PinnedItems", item->relative, item->pinned ? L"1" : L"0", settings);
+    return WritePrivateProfileStringW(L"PinnedItems", item->relative, item->pinned ? L"1" : L"0", settings);
 }
 
 static WCHAR group_letter(const WCHAR *name);
@@ -202,28 +202,37 @@ static BOOL uninstall_target(const WCHAR *target, const WCHAR *arguments)
     return uninstall;
 }
 
-static BOOL shortcut_uninstalls(const Item *item)
+static IShellLinkW *load_shortcut(const Item *item)
 {
-    if (item->folder) return FALSE;
+    if (item->folder) return NULL;
     const WCHAR *extension = wcsrchr(item->path, L'.');
-    if (!extension || lstrcmpiW(extension, L".lnk")) return FALSE;
-    if (uninstall_name(item->name)) return TRUE;
+    if (!extension || lstrcmpiW(extension, L".lnk")) return NULL;
     IShellLinkW *link = NULL;
     if (FAILED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER,
-                                &IID_IShellLinkW, (void **)&link))) return FALSE;
+                                &IID_IShellLinkW, (void **)&link))) return NULL;
     IPersistFile *file = NULL;
-    BOOL uninstaller = FALSE;
-    if (SUCCEEDED(IShellLinkW_QueryInterface(link, &IID_IPersistFile, (void **)&file))) {
-        if (SUCCEEDED(IPersistFile_Load(file, item->path, STGM_READ))) {
-            WCHAR target[MAX_PATH] = L"", arguments[1024] = L"";
-            IShellLinkW_GetPath(link, target, ARRAYSIZE(target), NULL, SLGP_RAWPATH);
-            IShellLinkW_GetArguments(link, arguments, ARRAYSIZE(arguments));
-            uninstaller = uninstall_target(target, arguments);
-        }
+    HRESULT result = IShellLinkW_QueryInterface(link, &IID_IPersistFile, (void **)&file);
+    if (SUCCEEDED(result)) {
+        result = IPersistFile_Load(file, item->path, STGM_READ);
         IPersistFile_Release(file);
     }
+    if (SUCCEEDED(result)) return link;
     IShellLinkW_Release(link);
-    return uninstaller;
+    return NULL;
+}
+
+static BOOL shortcut_uninstalls(const Item *item)
+{
+    const WCHAR *extension = wcsrchr(item->path, L'.');
+    if (item->folder || !extension || lstrcmpiW(extension, L".lnk")) return FALSE;
+    if (uninstall_name(item->name)) return TRUE;
+    IShellLinkW *link = load_shortcut(item);
+    if (!link) return FALSE;
+    WCHAR target[MAX_PATH] = L"", arguments[1024] = L"";
+    IShellLinkW_GetPath(link, target, ARRAYSIZE(target), NULL, SLGP_RAWPATH);
+    IShellLinkW_GetArguments(link, arguments, ARRAYSIZE(arguments));
+    IShellLinkW_Release(link);
+    return uninstall_target(target, arguments);
 }
 
 static BOOL show_item(const Item *item)
@@ -1417,6 +1426,54 @@ static void build_previews(void)
     }
 }
 
+static void seed_default_pins(void)
+{
+    static const WCHAR *executables[] = {
+        L"iexplore.exe", L"mspaint.exe", L"moviemk.exe", L"notepad.exe",
+        L"spider.exe", L"pinball.exe", L"explorer.exe", L"wmplayer.exe"
+    };
+    Item *candidates[ARRAYSIZE(executables)] = {0};
+    int priorities[ARRAYSIZE(executables)] = {0};
+    for (size_t i = 0; i < count; ++i) {
+        Item *item = &items[i];
+        if (item->uninstaller) continue;
+        IShellLinkW *link = load_shortcut(item);
+        if (!link) continue;
+        WCHAR target[MAX_PATH] = L"", arguments[1024] = L"";
+        IShellLinkW_GetPath(link, target, ARRAYSIZE(target), NULL, 0);
+        IShellLinkW_GetArguments(link, arguments, ARRAYSIZE(arguments));
+        IShellLinkW_Release(link);
+        const WCHAR *base = wcsrchr(target, L'\\');
+        base = base ? base + 1 : target;
+        for (size_t j = 0; j < ARRAYSIZE(executables); ++j) {
+            if (lstrcmpiW(base, executables[j])) continue;
+            DWORD attributes = GetFileAttributesW(target);
+            if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) break;
+            int priority = 1 + (!arguments[0] ? 2 : 0) + (item->topLevel ? 1 : 0);
+            if (priority > priorities[j]) {
+                priorities[j] = priority;
+                candidates[j] = item;
+            }
+            break;
+        }
+    }
+
+    BOOL saved = TRUE;
+    for (size_t i = 0; i < ARRAYSIZE(candidates); ++i) {
+        Item *item = candidates[i];
+        if (!item || item->pinned ||
+            GetPrivateProfileIntW(L"PinnedItems", item->relative, -1, settings) != (UINT)-1)
+            continue;
+        item->pinned = TRUE;
+        if (!save_pin(item)) {
+            item->pinned = FALSE;
+            saved = FALSE;
+        }
+    }
+    if (saved && WritePrivateProfileStringW(L"Layout", L"SeedDefaultPins", NULL, settings))
+        seedDefaultPins = FALSE;
+}
+
 static void update_catalog(void)
 {
     HIMAGELIST nextLarge = ImageList_Create(iconSize, iconSize, ILC_COLOR32 | ILC_MASK, 16, 16);
@@ -1442,6 +1499,7 @@ static void update_catalog(void)
         scan_folder(roots[i], programs, L"");
     }
     if (count) qsort(items, count, sizeof(*items), compare_items);
+    if (seedDefaultPins && (roots[0][0] || roots[1][0])) seed_default_pins();
     build_previews();
     ListView_SetImageList(folderList, largeIcons, LVSIL_NORMAL);
     free(cachedItems);
@@ -2625,9 +2683,9 @@ static INT_PTR CALLBACK layout_dialog(HWND dialog, UINT message, WPARAM wParam, 
             HICON icon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDI_STARTXP));
             if (WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, description, -1,
                                     ansi, sizeof(ansi), NULL, &substituted) && !substituted)
-                ShellAboutA(dialog, "StartXP", ansi, icon);
+                ShellAboutA(dialog, "StartXP 1.0", ansi, icon);
             else
-                ShellAboutW(dialog, L"StartXP", description, icon);
+                ShellAboutW(dialog, L"StartXP 1.0", description, icon);
             return TRUE;
         }
         case IDCANCEL:
@@ -3217,10 +3275,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
         BOOL initialized = WriteFile(config, &bom, sizeof(bom), &written, NULL);
         CloseHandle(config);
         if (!initialized || written != sizeof(bom)) return 1;
+        seedDefaultPins = TRUE;
+        WritePrivateProfileStringW(L"Layout", L"SeedDefaultPins", L"1", settings);
         WritePrivateProfileStringW(L"Layout", L"Width", L"640", settings);
         WritePrivateProfileStringW(L"Layout", L"Height", L"530", settings);
         WritePrivateProfileStringW(L"Layout", L"TileWidth", L"88", settings);
     }
+    seedDefaultPins = seedDefaultPins || setting(L"SeedDefaultPins", 0, 0, 1);
     russian = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN;
     menuWidth = setting(L"Width", 640, 420, 1200);
     menuHeight = setting(L"Height", 530, 380, 1000);
@@ -3288,9 +3349,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
         else
             roots[i][0] = 0;
     }
+    BOOL openAfterCatalog = !startup && seedDefaultPins;
     if (!startup) {
         load_user_assets();
-        open_menu();
+        if (!openAfterCatalog) open_menu();
         UpdateWindow(hwnd);
         UpdateWindow(content);
     }
@@ -3304,6 +3366,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
                 if (firstCatalog && startup) load_user_assets();
                 firstCatalog = FALSE;
                 update_catalog();
+                if (openAfterCatalog) {
+                    openAfterCatalog = FALSE;
+                    open_menu();
+                }
                 continue;
             }
             HANDLE active[ARRAYSIZE(watches)];
