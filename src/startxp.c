@@ -1353,17 +1353,17 @@ static LRESULT CALLBACK content_proc(HWND hwnd, UINT message, WPARAM wParam, LPA
     case WM_LBUTTONDOWN:
         if (IsWindowVisible(folderCard)) {
             close_folder();
-            SetFocus(hwnd);
-            return 0;
+            pressedEntry = -1;
+        } else {
+            pressedEntry = hit_entry(lParam);
         }
+        selected = hovered = pressedEntry;
         SetFocus(hwnd);
-        pressedEntry = hit_entry(lParam);
         if (pressedEntry >= 0) {
-            selected = pressedEntry;
             start_shortcut_drag(hwnd, entries[pressedEntry].item, lParam);
             if (GetCapture() != hwnd) SetCapture(hwnd);
-            InvalidateRect(hwnd, NULL, FALSE);
         }
+        InvalidateRect(hwnd, NULL, FALSE);
         return 0;
     case WM_LBUTTONUP: {
         int pressed = pressedEntry;
@@ -3440,7 +3440,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
             if (message.hwnd == search && message.wParam == VK_DOWN) {
                 BOOL searching = GetWindowTextLengthW(search) != 0;
                 SetFocus(content);
-                select_entry(searching ? selected : edge_entry(1));
+                select_entry(searching && selected >= 0 ? selected : edge_entry(1));
                 continue;
             }
         }
