@@ -3,7 +3,7 @@
 #include <windows.h>
 #include "resource.h"
 
-IDD_LAYOUT DIALOGEX 0, 0, 238, 193
+IDD_LAYOUT DIALOGEX 0, 0, 238, 229
 STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "StartXP Settings"
 FONT 8, "Tahoma"
@@ -23,7 +23,9 @@ BEGIN
     LTEXT           "Program &view:", -1, 12, 122, 105, 10
     COMBOBOX        IDC_VIEW_MODE, 124, 119, 93, 58, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
     CONTROL         "Show &system shortcuts on the left", IDC_SHOW_LINKS, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 143, 180, 12
-    PUSHBUTTON      "E&xit StartXP", IDC_EXIT_STARTXP, 12, 169, 62, 15
-    DEFPUSHBUTTON   "OK", IDOK, 117, 169, 51, 15
-    PUSHBUTTON      "Cancel", IDCANCEL, 175, 169, 51, 15
+    CONTROL         "Open folders in a &separate page", IDC_FOLDER_PAGE, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 159, 180, 12
+    CONTROL         "Start with &Windows", IDC_START_WITH_WINDOWS, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 175, 180, 12
+    PUSHBUTTON      "E&xit StartXP", IDC_EXIT_STARTXP, 12, 205, 62, 15
+    DEFPUSHBUTTON   "OK", IDOK, 117, 205, 51, 15
+    PUSHBUTTON      "Cancel", IDCANCEL, 175, 205, 51, 15
 END
