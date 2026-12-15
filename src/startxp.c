@@ -17,6 +17,7 @@
 #include <vssym32.h>
 #include <windowsx.h>
 #include <limits.h>
+#include <math.h>
 #include <stdlib.h>
 #include <wchar.h>
 
@@ -28,7 +29,7 @@ static const WCHAR *tr(const WCHAR *english, const WCHAR *translated)
     return russian ? translated : english;
 }
 
-enum { SEARCH = 100, VIEW, OPTIONS, PINS_TOGGLE, FOLDER_BACK, FOLDER_CLOSE, TOGGLE = WM_APP + 1, CHECK_FOREGROUND, OPEN_MENU, DISMISS_MENU, SCROLL_MENU };
+enum { SEARCH = 100, VIEW, OPTIONS, PINS_TOGGLE, FOLDER_BACK, FOLDER_CLOSE, TOGGLE = WM_APP + 1, CHECK_FOREGROUND, OPEN_MENU, DISMISS_MENU, SCROLL_MENU, ORDER_MENU };
 enum { XP_ACCOUNT_HEIGHT = 64, ACCOUNT_FRAME_SIZE = 62, ACCOUNT_PICTURE_SIZE = 48 };
 enum { SEARCH_BAR_HEIGHT = 46, FOOTER_HEIGHT = 44, CLASSIC_EDGE = 2, PROGRAM_BOTTOM = 1 };
 enum { SYSTEM_FIRST = 300, SESSION_LOGOFF = 320, SESSION_SHUTDOWN };
@@ -61,7 +62,8 @@ typedef struct {
     WCHAR name[MAX_PATH];
     int icon, smallIcon;
     BOOL pinned, folder, topLevel, uninstaller;
-    FILETIME lastWrite;
+    FILETIME lastWrite, created;
+    BOOL recentOwn, recent;
     int preview[4], previewCount;
 } Item;
 
@@ -74,7 +76,12 @@ static HWND window, search, content, view, pinsToggle, options;
 static HWND systemButtons[ARRAYSIZE(systemLinks)], logoffButton, shutdownButton;
 enum { COMPUTER_LINK = 0, CONTROL_PANEL_LINK = 2, SEARCH_LINK = 5, RUN_LINK = 6, APPWIZ_LINK = 7 };
 static HICON systemIcons[ARRAYSIZE(systemLinks)], settingsIcon;
-static HBITMAP lunaSessionIcons, lunaAvatarFrame;
+static HBITMAP lunaAvatarFrame;
+static SIZE sessionSizes[SPLS_PRESSED + 1];
+static HBITMAP classicSessionImages[2];
+static HDC classicSessionDC;
+static int footerHeight = FOOTER_HEIGHT;
+static int sessionWidth = 38, sessionHeight = 26;
 static COLORREF placesText, groupColor, groupFrameColor;
 static HWND hoveredAction;
 static BOOL showSystemLinks = TRUE, settingsOpen, folderPage, hideUninstallers;
@@ -84,8 +91,8 @@ static HWND folderCard, folderList, folderBack, folderClose;
 static WCHAR folderCaption[MAX_PATH];
 static int folderIcon = -1;
 static BOOL folderEmpty;
-enum { FOLDER_SLIDE_TIMER = 2, FOLDER_SLIDE_MS = 165, PAGE_LIST_TOP = 77, CARD_CAPTION = 31, CARD_LIST_TOP = 40,
-       CARD_CLOSE_WIDTH = 72, CARD_INSET = 12, CARD_MARGIN = 14, CARD_FOOTER = 36 };
+enum { FOLDER_SLIDE_TIMER = 2, FOLDER_SLIDE_MS = 165, PAGE_LIST_TOP = 77, CARD_TITLE_PAD = 3, CARD_CONTENT_PAD = 4,
+       CARD_INSET = 12, CARD_MARGIN = 14, CARD_MAX_WIDTH = 490 };
 static DWORD folderSlideStarted;
 static int folderSlideWidth, folderSlideFrom, folderSlideTo;
 static BOOL folderSlideCloses;
@@ -94,7 +101,7 @@ static int folderSlidePreviousX;
 static HHOOK keyboard, mouse;
 static HANDLE inputThread, inputReady;
 static DWORD inputThreadId;
-static HWINEVENTHOOK foregroundHook;
+static HWINEVENTHOOK foregroundHook, shellOrderHook;
 static HWND passiveForeground;
 static BOOL openingMenu;
 static HIMAGELIST largeIcons, smallIcons;
@@ -112,12 +119,91 @@ static WORD foldGlyph[2][FOLD_GLYPH_SIZE];
 static BOOL foldGlyphAvailable[2];
 static unsigned themeRevision;
 static int accountHeight = XP_ACCOUNT_HEIGHT;
-static int programLeftEdge = CLASSIC_EDGE, programRightEdge = CLASSIC_EDGE;
-static HFONT menuFont, headingFont, folderFont, accountFont;
+static HFONT menuFont, headingFont, folderFont, folderCaptionFont, accountFont;
+static int cardFrameX, cardFrameY, cardCaptionHeight;
+static SIZE cardCaptionButton;
 static BOOL ownsMenuFont;
 static void round_window(HWND hwnd, int radius);
 static WCHAR roots[2][MAX_PATH];
 static HANDLE watches[2] = {INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE};
+
+/* Reuse one bitmap per paint target. No composition styles or Vista APIs are
+   needed: each finished surface reaches the screen in a single BitBlt. */
+typedef struct {
+    HDC dc;
+    HBITMAP bitmap, original;
+    int width, height, saved;
+} PaintBuffer;
+static PaintBuffer windowBuffer, contentBuffer, actionBuffer, footerBuffer, folderBuffer;
+static BOOL windowSurfaceValid;
+static int windowSurfaceWidth, windowSurfaceHeight;
+typedef struct {
+    PaintBuffer buffer;
+    BOOL valid;
+    int fallback;
+} PanelCache;
+static PanelCache panelCache[3];
+
+static void release_buffer(PaintBuffer *buffer)
+{
+    if (buffer->dc && buffer->original) SelectObject(buffer->dc, buffer->original);
+    if (buffer->bitmap) DeleteObject(buffer->bitmap);
+    if (buffer->dc) DeleteDC(buffer->dc);
+    memset(buffer, 0, sizeof(*buffer));
+}
+
+static BOOL size_buffer(PaintBuffer *buffer, HDC target, int width, int height)
+{
+    if (buffer->saved || width <= 0 || height <= 0) return FALSE;
+    if (buffer->dc && buffer->width == width && buffer->height == height) return TRUE;
+    release_buffer(buffer);
+    buffer->dc = CreateCompatibleDC(target);
+    buffer->bitmap = buffer->dc ? CreateCompatibleBitmap(target, width, height) : NULL;
+    buffer->original = buffer->bitmap ? SelectObject(buffer->dc, buffer->bitmap) : NULL;
+    if (!buffer->original || buffer->original == HGDI_ERROR) {
+        buffer->original = NULL;
+        release_buffer(buffer);
+        return FALSE;
+    }
+    buffer->width = width;
+    buffer->height = height;
+    return TRUE;
+}
+
+static HDC begin_buffer(PaintBuffer *buffer, HDC target, RECT bounds)
+{
+    int width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
+    if (buffer->saved || width <= 0 || height <= 0) return target;
+    /* Buttons have different sizes; keep the largest canvas instead of
+       reallocating it for every adjacent button during a full repaint. */
+    if ((!buffer->dc || buffer->width < width || buffer->height < height) &&
+        !size_buffer(buffer, target, max(width, buffer->width), max(height, buffer->height)))
+        return target;
+    buffer->saved = SaveDC(buffer->dc);
+    if (!buffer->saved) return target;
+    SetViewportOrgEx(buffer->dc, -bounds.left, -bounds.top, NULL);
+    IntersectClipRect(buffer->dc, bounds.left, bounds.top, bounds.right, bounds.bottom);
+    return buffer->dc;
+}
+
+static BOOL end_buffer(PaintBuffer *buffer, HDC target, HDC painted, RECT bounds)
+{
+    if (painted == target) return TRUE;
+    BOOL copied = BitBlt(target, bounds.left, bounds.top, bounds.right - bounds.left,
+                         bounds.bottom - bounds.top, painted, bounds.left, bounds.top, SRCCOPY);
+    RestoreDC(buffer->dc, buffer->saved);
+    buffer->saved = 0;
+    return copied;
+}
+
+static void clear_panel_cache(void)
+{
+    windowSurfaceValid = FALSE;
+    for (size_t i = 0; i < ARRAYSIZE(panelCache); ++i) {
+        release_buffer(&panelCache[i].buffer);
+        panelCache[i].valid = FALSE;
+    }
+}
 
 static int setting(const WCHAR *name, int fallback, int low, int high)
 {
@@ -240,8 +326,58 @@ static BOOL show_item(const Item *item)
     return !hideUninstallers || !item->uninstaller;
 }
 
+static ULONGLONG file_time_value(FILETIME time)
+{
+    return ((ULONGLONG)time.dwHighDateTime << 32) | time.dwLowDateTime;
+}
+
+static void creation_stamp(const Item *item, WCHAR stamp[17])
+{
+    wsprintfW(stamp, L"%08lX%08lX", item->created.dwHighDateTime, item->created.dwLowDateTime);
+}
+
+static void update_recent(void)
+{
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    ULONGLONG current = file_time_value(now);
+    const ULONGLONG week = (ULONGLONG)7 * 24 * 60 * 60 * 10000000;
+    for (size_t i = 0; i < count; ++i) {
+        Item *item = &items[i];
+        ULONGLONG created = file_time_value(item->created);
+        item->recentOwn = FALSE;
+        if (created && created <= current && current - created < week) {
+            WCHAR stamp[17], used[17];
+            creation_stamp(item, stamp);
+            GetPrivateProfileStringW(L"RecentUsed", item->relative, L"", used, ARRAYSIZE(used), settings);
+            item->recentOwn = lstrcmpW(stamp, used) != 0;
+        }
+        item->recent = item->recentOwn;
+    }
+    /* A new descendant also marks every containing group, including merged folders. */
+    for (size_t i = 0; i < count; ++i) {
+        if (!items[i].recentOwn || !show_item(&items[i])) continue;
+        for (size_t j = 0; j < count; ++j) {
+            if (!items[j].folder) continue;
+            int length = lstrlenW(items[j].relative);
+            if (lstrlenW(items[i].relative) > length && items[i].relative[length] == L'\\' &&
+                !_wcsnicmp(items[i].relative, items[j].relative, length))
+                items[j].recent = TRUE;
+        }
+    }
+}
+
+static void mark_used(Item *item)
+{
+    if (!item->recentOwn) return;
+    WCHAR stamp[17];
+    creation_stamp(item, stamp);
+    if (WritePrivateProfileStringW(L"RecentUsed", item->relative, stamp, settings))
+        update_recent();
+}
+
 static void add_item(const WCHAR *path, const WCHAR *relative, const WCHAR *filename,
-                     BOOL folder, BOOL topLevel, FILETIME lastWrite)
+                     BOOL folder, BOOL topLevel, FILETIME lastWrite, FILETIME created)
 {
     const WCHAR *extension = wcsrchr(filename, L'.');
     if (!folder && (!extension || (_wcsicmp(extension, L".lnk") && _wcsicmp(extension, L".url") &&
@@ -254,6 +390,8 @@ static void add_item(const WCHAR *path, const WCHAR *relative, const WCHAR *file
         if (existing->folder != folder || lstrcmpiW(existing->relative, relative)) continue;
         if (explicitPin < 0)
             existing->pinned |= GetPrivateProfileIntW(L"Pinned", path, 0, settings) != 0;
+        if (folder && CompareFileTime(&created, &existing->created) > 0)
+            existing->created = created;
         return;
     }
 
@@ -278,6 +416,8 @@ static void add_item(const WCHAR *path, const WCHAR *relative, const WCHAR *file
                                    explicitPin != 0;
 
     item->lastWrite = lastWrite;
+    item->created = created;
+    item->recentOwn = item->recent = FALSE;
     item->previewCount = 0;
     const Item *cached = cachedCount ? bsearch(item, cachedItems, cachedCount,
                                                sizeof(*cachedItems), compare_items) : NULL;
@@ -313,7 +453,8 @@ static void scan_folder(const WCHAR *folder, const WCHAR *programs, const WCHAR 
                 wsprintfW(relative, L"%s\\%s", prefix, entry.cFileName);
             else
                 lstrcpyW(relative, entry.cFileName);
-            add_item(path, relative, entry.cFileName, directory, !*prefix, entry.ftLastWriteTime);
+            add_item(path, relative, entry.cFileName, directory, !*prefix,
+                     entry.ftLastWriteTime, entry.ftCreationTime);
             if (directory) scan_folder(path, NULL, relative);
         }
     } while (FindNextFileW(scan, &entry));
@@ -391,6 +532,8 @@ static void launch(int index)
     hide_menu();
     if ((INT_PTR)ShellExecuteW(window, L"open", item->path, NULL, NULL, SW_SHOWNORMAL) <= 32)
         MessageBoxW(NULL, item->name, tr(L"Could not open shortcut", L"Не удалось открыть ярлык"), MB_ICONERROR);
+    else
+        mark_used(item);
 }
 
 static HRESULT create_folder_link(const WCHAR *source, const WCHAR *destination)
@@ -705,6 +848,7 @@ static void refresh(BOOL fromTop)
                 currentLetter = letter;
             }
         }
+        if (!flow.tile) flow.rowHeight = items[i].recent ? 44 : 28;
         add_shortcut(&flow, i);
         if (selected < 0) selected = (int)entryCount - 1;
     }
@@ -714,11 +858,6 @@ static void refresh(BOOL fromTop)
     finish_row(&flow);
     contentHeight = flow.y + 8;
     set_scroll(fromTop ? 0 : scrollY);
-}
-
-static int program_top_edge(void)
-{
-    return theme && IsThemePartDefined(theme, SPP_PROGLIST, 0) ? 3 : 0;
 }
 
 static BOOL sidebar_visible(void)
@@ -737,14 +876,51 @@ static int footer_link_slot(int link)
     }
 }
 
+static RECT menu_band(int part)
+{
+    RECT rect = client(window);
+    if (part == SPP_LOGOFF)
+        rect.top = rect.bottom - footerHeight;
+    else {
+        rect.top = accountHeight;
+        rect.bottom -= footerHeight;
+    }
+    return rect;
+}
+
+static RECT program_bounds(void)
+{
+    RECT rect = menu_band(SPP_PLACESLIST);
+    rect.top += SEARCH_BAR_HEIGHT;
+    if (sidebar_visible()) rect.left = SIDEBAR_WIDTH;
+    return rect;
+}
+
+static RECT panel_content(int part, RECT bounds)
+{
+    RECT inside = bounds;
+    if (!theme) {
+        InflateRect(&inside, -CLASSIC_EDGE, -CLASSIC_EDGE);
+    } else {
+        int border = max(1, GetSystemMetrics(SM_CXBORDER));
+        if (part != SPP_PROGLIST || !sidebar_visible()) inside.left += border;
+        inside.right -= border;
+    }
+    inside.left = max(bounds.left, min(inside.left, bounds.right - 1));
+    inside.top = max(bounds.top, min(inside.top, bounds.bottom - 1));
+    inside.right = max(inside.left + 1, min(inside.right, bounds.right));
+    inside.bottom = max(inside.top + 1, min(inside.bottom, bounds.bottom));
+    return inside;
+}
+
 static void layout(void)
 {
+    windowSurfaceValid = FALSE;
     RECT rect = client(window);
     int width = rect.right, height = rect.bottom;
     int contentTop = accountHeight + SEARCH_BAR_HEIGHT;
     BOOL sidebar = sidebar_visible();
-    int contentLeft = sidebar ? SIDEBAR_WIDTH + programLeftEdge : theme ? 0 : CLASSIC_EDGE;
-    int available = height - contentTop - FOOTER_HEIGHT - 20;
+    int available = height - contentTop - footerHeight - 20;
     int visibleLinks = 0;
     for (size_t i = 0; i < ARRAYSIZE(systemButtons); ++i)
         if (enabledSystemLinks & (1u << i)) ++visibleLinks;
@@ -752,10 +928,11 @@ static void layout(void)
     int linkGap = linkStep >= 26 ? 10 : 4;
     int searchLeft = systemIcons[SEARCH_LINK] ? 43 : 15;
     MoveWindow(search, searchLeft, accountHeight + 12, max(1, width - searchLeft - 15), 22, TRUE);
-    int programTop = contentTop + program_top_edge();
-    MoveWindow(content, contentLeft, programTop, max(1, width - contentLeft - programRightEdge),
-               max(1, height - programTop - FOOTER_HEIGHT - PROGRAM_BOTTOM), TRUE);
-    int linkLeft = max(8, programLeftEdge + 4);
+    RECT programs = panel_content(SPP_PROGLIST, program_bounds());
+    MoveWindow(content, programs.left, programs.top, programs.right - programs.left,
+               programs.bottom - programs.top, TRUE);
+    RECT places = panel_content(SPP_PLACESLIST, menu_band(SPP_PLACESLIST));
+    int linkLeft = max(8, places.left + 4);
     int row = 0;
     BOOL showGap = (enabledSystemLinks & 3u) && (enabledSystemLinks & ~3u);
     for (size_t i = 0; i < ARRAYSIZE(systemButtons); ++i) {
@@ -763,7 +940,7 @@ static void layout(void)
         int slot = sidebar ? -1 : footer_link_slot((int)i);
         BOOL visible = sidebar && (enabledSystemLinks & (1u << i));
         if (slot >= 0) {
-            MoveWindow(button, 111 + slot * 32, height - 35, 29, 26, TRUE);
+            MoveWindow(button, 111 + slot * 32, height - (footerHeight + 26) / 2, 29, 26, TRUE);
         } else if (visible) {
             MoveWindow(button, linkLeft, contentTop + 10 + row * linkStep +
                        (i >= 2 && showGap ? linkGap : 0),
@@ -772,9 +949,14 @@ static void layout(void)
         }
         ShowWindow(button, visible || slot >= 0 ? SW_SHOWNA : SW_HIDE);
     }
-    MoveWindow(options, 13, height - 35, 89, 26, TRUE);
-    MoveWindow(logoffButton, width - 99, height - 35, 38, 26, TRUE);
-    MoveWindow(shutdownButton, width - 53, height - 35, 38, 26, TRUE);
+    MoveWindow(options, 13, height - (footerHeight + 26) / 2, 89, 26, TRUE);
+    int sessionTop = height - (footerHeight + sessionHeight) / 2;
+    int linkRight = sidebar ? 102 : 236;
+    int buttonWidth = min(sessionWidth, max(38, (width - linkRight - 23) / 2));
+    int shutdownLeft = width - 15 - buttonWidth;
+    MoveWindow(logoffButton, shutdownLeft - 8 - buttonWidth, sessionTop,
+               buttonWidth, sessionHeight, TRUE);
+    MoveWindow(shutdownButton, shutdownLeft, sessionTop, buttonWidth, sessionHeight, TRUE);
     round_window(window, theme ? cornerRadius : 0);
     refresh(FALSE);
     if (folderCard && IsWindowVisible(folderCard)) show_folder(-1, 0);
@@ -786,10 +968,185 @@ static BOOL draw_theme(HTHEME handle, HDC dc, int part, int state, const RECT *r
            SUCCEEDED(DrawThemeBackground(handle, dc, part, state, rect, NULL));
 }
 
-static void draw_panel(HDC dc, RECT rect, int part, int fallback)
+static BOOL draw_panel_surface(HDC dc, RECT target, int part, int fallback)
+{
+    /* StartPanel contains Explorer's frames and accent strips. Only its content
+       is a reusable background for our search, sidebar and program widgets. */
+    RECT source = {0};
+    if (FAILED(GetThemeRect(theme, part, 0, TMT_DEFAULTPANESIZE, &source))) {
+        SIZE size = {0};
+        GetThemePartSize(theme, dc, part, 0, NULL, TS_TRUE, &size);
+        source.right = max(64, size.cx);
+        source.bottom = max(64, size.cy);
+    }
+    OffsetRect(&source, -source.left, -source.top);
+    MARGINS sizing = {0};
+    GetThemeMargins(theme, dc, part, 0, TMT_SIZINGMARGINS, NULL, &sizing);
+    RECT interior = source;
+    if (FAILED(GetThemeBackgroundContentRect(theme, dc, part, 0, &source, &interior))) {
+        interior.left += max(0, sizing.cxLeftWidth);
+        interior.right -= max(0, sizing.cxRightWidth);
+        interior.top += max(0, sizing.cyTopHeight);
+        interior.bottom -= max(0, sizing.cyBottomHeight);
+    }
+    int borderX = max(1, GetSystemMetrics(SM_CXBORDER));
+    int borderY = max(1, GetSystemMetrics(SM_CYBORDER));
+    if (interior.left < source.left) interior.left = source.left + max(borderX, sizing.cxLeftWidth);
+    if (interior.right > source.right) interior.right = source.right - max(borderX, sizing.cxRightWidth);
+    if (interior.top < source.top) interior.top = source.top + max(borderY, sizing.cyTopHeight);
+    if (interior.bottom > source.bottom) interior.bottom = source.bottom - max(borderY, sizing.cyBottomHeight);
+    interior.left = max(source.left + borderX, interior.left);
+    interior.right = min(source.right - borderX, interior.right);
+    interior.top = max(source.top + borderY, interior.top);
+    interior.bottom = min(source.bottom - borderY, interior.bottom);
+    if (interior.right <= interior.left || interior.bottom <= interior.top) return FALSE;
+
+    int width = target.right - target.left, height = target.bottom - target.top;
+    if (width <= 0 || height <= 0) return FALSE;
+    int sizingType = ST_STRETCH;
+    GetThemeEnumValue(theme, part, 0, TMT_SIZINGTYPE, &sizingType);
+    if (sizingType == ST_TILE) {
+        /* Let UxTheme tile at its native scale; extend the canvas by its padding. */
+        source.right = width + interior.left + source.right - interior.right;
+        source.bottom = height + interior.top + source.bottom - interior.bottom;
+        interior.right = interior.left + width;
+        interior.bottom = interior.top + height;
+    }
+    if (source.right <= 0 || source.bottom <= 0 || source.right > 4096 || source.bottom > 4096)
+        return FALSE;
+    HDC buffer = CreateCompatibleDC(dc);
+    HBITMAP image = buffer ? CreateCompatibleBitmap(dc, source.right, source.bottom) : NULL;
+    HBITMAP previous = image ? SelectObject(buffer, image) : NULL;
+    BOOL painted = FALSE;
+    if (previous) {
+        FillRect(buffer, &source, GetSysColorBrush(fallback));
+        if (draw_theme(theme, buffer, part, 0, &source)) {
+            int stretch = SetStretchBltMode(dc, COLORONCOLOR);
+            painted = StretchBlt(dc, target.left, target.top, width, height, buffer,
+                                 interior.left, interior.top, interior.right - interior.left,
+                                 interior.bottom - interior.top, SRCCOPY);
+            if (stretch) SetStretchBltMode(dc, stretch);
+        }
+        SelectObject(buffer, previous);
+    }
+    if (image) DeleteObject(image);
+    if (buffer) DeleteDC(buffer);
+    return painted;
+}
+
+static void render_panel(HDC dc, RECT rect, int part, int fallback)
 {
     FillRect(dc, &rect, GetSysColorBrush(fallback));
-    draw_theme(theme, dc, part, 0, &rect);
+    if (theme && (part == SPP_PROGLIST || part == SPP_PLACESLIST)) {
+        draw_panel_surface(dc, rect, part, fallback);
+    } else {
+        draw_theme(theme, dc, part, 0, &rect);
+    }
+}
+
+/* Full panel coordinates are preserved when copying cached backgrounds into
+   child buttons, so gradients and tiled themes still meet at their seams. */
+static void draw_panel(HDC dc, RECT rect, int part, int fallback)
+{
+    int slot = part == SPP_PROGLIST ? 0 : part == SPP_PLACESLIST ? 1 :
+               part == SPP_LOGOFF ? 2 : -1;
+    int width = rect.right - rect.left, height = rect.bottom - rect.top;
+    if (slot >= 0 && width > 0 && height > 0 && width <= 2048 && height <= 2048) {
+        PanelCache *cache = &panelCache[slot];
+        if (cache->buffer.width != width || cache->buffer.height != height ||
+            cache->fallback != fallback) cache->valid = FALSE;
+        if (size_buffer(&cache->buffer, dc, width, height)) {
+            if (!cache->valid) {
+                RECT surface = {0, 0, width, height};
+                render_panel(cache->buffer.dc, surface, part, fallback);
+                cache->fallback = fallback;
+                cache->valid = TRUE;
+            }
+            if (BitBlt(dc, rect.left, rect.top, width, height,
+                       cache->buffer.dc, 0, 0, SRCCOPY)) return;
+        }
+    }
+    render_panel(dc, rect, part, fallback);
+}
+
+static void paint_body_frame(HDC dc, RECT body)
+{
+    if (!theme) return;
+    int width = body.right - body.left, height = body.bottom - body.top;
+    if (width <= 0 || height <= 0) return;
+    int border = min(width, max(1, GetSystemMetrics(SM_CXBORDER)));
+    HDC buffer = CreateCompatibleDC(dc);
+    HBITMAP image = buffer ? CreateCompatibleBitmap(dc, width, height) : NULL;
+    HBITMAP previous = image ? SelectObject(buffer, image) : NULL;
+    if (previous) {
+        RECT source = {0, 0, width, height};
+        for (int side = 0; side < 2; ++side) {
+            FillRect(buffer, &source, GetSysColorBrush(COLOR_3DSHADOW));
+            /* Render the complete nine-slice first: a thin destination clip can
+               make UxTheme omit its stretched edge while keeping its corners. */
+            draw_theme(theme, buffer, side ? SPP_PLACESLIST : SPP_PROGLIST, 0, &source);
+            int x = side ? width - border : 0;
+            BitBlt(dc, body.left + x, body.top, border, height, buffer, x, 0, SRCCOPY);
+        }
+        SelectObject(buffer, previous);
+    }
+    if (image) DeleteObject(image);
+    if (buffer) DeleteDC(buffer);
+}
+
+static void paint_header_separator(HDC dc, RECT body)
+{
+    if (!theme) return;
+    MARGINS left = {0}, right = {0};
+    if (FAILED(GetThemeMargins(theme, dc, SPP_PROGLIST, 0, TMT_SIZINGMARGINS, NULL, &left)) ||
+        FAILED(GetThemeMargins(theme, dc, SPP_PLACESLIST, 0, TMT_SIZINGMARGINS, NULL, &right)))
+        return;
+    int band = left.cyTopHeight;
+    /* A matching thin top slice is the native shared separator below UserPane.
+       Taller slices contain panel decoration rather than a header accent. */
+    if (band <= 0 || band != right.cyTopHeight ||
+        band > GetSystemMetrics(SM_CYEDGE) + GetSystemMetrics(SM_CYBORDER))
+        return;
+    int width = body.right - body.left, height = body.bottom - body.top;
+    if (width < 2 || height < band) return;
+    int join = width / 2;
+    RECT nativeLeft, nativeRight;
+    if (SUCCEEDED(GetThemeRect(theme, SPP_PROGLIST, 0, TMT_DEFAULTPANESIZE, &nativeLeft)) &&
+        SUCCEEDED(GetThemeRect(theme, SPP_PLACESLIST, 0, TMT_DEFAULTPANESIZE, &nativeRight))) {
+        int first = nativeLeft.right - nativeLeft.left;
+        int second = nativeRight.right - nativeRight.left;
+        if (first > 0 && second > 0) join = MulDiv(width, first, first + second);
+    }
+    join = max(1, min(width - 1, join));
+    HDC buffer = CreateCompatibleDC(dc);
+    HBITMAP image = buffer ? CreateCompatibleBitmap(dc, width, height) : NULL;
+    HBITMAP previous = image ? SelectObject(buffer, image) : NULL;
+    if (previous) {
+        RECT first = {0, 0, join, height}, second = {join, 0, width, height};
+        RECT background = {0, 0, width, height};
+        FillRect(buffer, &background, GetSysColorBrush(COLOR_BTNFACE));
+        if (draw_theme(theme, buffer, SPP_PROGLIST, 0, &first) &&
+            draw_theme(theme, buffer, SPP_PLACESLIST, 0, &second)) {
+            int shared = 0;
+            while (shared < band) {
+                COLORREF a = GetPixel(buffer, join - 1, shared);
+                COLORREF b = GetPixel(buffer, join, shared);
+                /* A shared header accent meets at the native column seam.
+                   Unrelated panel edges (e.g. Royale) must stay with their panels. */
+                if (a == CLR_INVALID || b == CLR_INVALID ||
+                    abs((int)GetRValue(a) - (int)GetRValue(b)) > 16 ||
+                    abs((int)GetGValue(a) - (int)GetGValue(b)) > 16 ||
+                    abs((int)GetBValue(a) - (int)GetBValue(b)) > 16)
+                    break;
+                ++shared;
+            }
+            if (shared)
+                BitBlt(dc, body.left, body.top, width, shared, buffer, 0, 0, SRCCOPY);
+        }
+        SelectObject(buffer, previous);
+    }
+    if (image) DeleteObject(image);
+    if (buffer) DeleteDC(buffer);
 }
 
 static COLORREF panel_text(int part, int fallback)
@@ -806,6 +1163,13 @@ static RECT entry_rect(const Entry *entry)
     return rect;
 }
 
+static void invalidate_entry(int index)
+{
+    if (index < 0 || (size_t)index >= entryCount) return;
+    RECT rect = entry_rect(&entries[index]);
+    InvalidateRect(content, &rect, FALSE);
+}
+
 static BOOL is_shortcut(const Entry *entry)
 {
     return !entry->letter && entry->item >= 0;
@@ -818,75 +1182,10 @@ static COLORREF mix_colors(COLORREF first, COLORREF second, int percent)
                (GetBValue(first) * (100 - percent) + GetBValue(second) * percent) / 100);
 }
 
-static RECT menu_band(int part)
-{
-    RECT rect = client(window);
-    if (part == SPP_LOGOFF)
-        rect.top = rect.bottom - FOOTER_HEIGHT;
-    else {
-        rect.top = accountHeight + SEARCH_BAR_HEIGHT;
-        /* Its outer edge stays outside the visible sidebar. The program pane owns the join. */
-        rect.right = SIDEBAR_WIDTH + (theme ? programRightEdge : 0);
-        rect.bottom -= FOOTER_HEIGHT;
-    }
-    return rect;
-}
-
-static void paint_outer_edge(HDC dc, RECT pane, BOOL left)
-{
-    RECT edge = pane;
-    if (left)
-        edge.right = min(edge.right, edge.left + programLeftEdge);
-    else
-        edge.left = max(edge.left, edge.right - programRightEdge);
-    FillRect(dc, &edge, GetSysColorBrush(COLOR_3DSHADOW));
-
-    int saved = SaveDC(dc);
-    if (!saved) return;
-    IntersectClipRect(dc, edge.left, edge.top, edge.right, edge.bottom);
-    int part = left ? SPP_PROGLIST : SPP_PLACESLIST;
-    if (!draw_theme(theme, dc, part, 0, &pane))
-        DrawEdge(dc, &pane, EDGE_SUNKEN, left ? BF_LEFT : BF_RIGHT);
-    RestoreDC(dc, saved);
-}
-
 static void paint_program_frame(HDC dc, RECT programs)
 {
-    if (sidebar_visible()) {
-        RECT divider = {programs.left, programs.top + program_top_edge(),
-                        programs.left + programLeftEdge, programs.bottom - PROGRAM_BOTTOM};
-        int saved = SaveDC(dc);
-        if (saved) {
-            IntersectClipRect(dc, divider.left, divider.top, divider.right, divider.bottom);
-            RECT background = programs;
-            background.right -= programRightEdge;
-            background.bottom = divider.bottom;
-            draw_panel(dc, background, SPP_PROGLIST, COLOR_WINDOW);
-            if (!theme) DrawEdge(dc, &background, EDGE_SUNKEN, BF_LEFT);
-            RestoreDC(dc, saved);
-        }
-    }
-    paint_outer_edge(dc, programs, FALSE);
-    RECT lower = {programs.left, programs.bottom - PROGRAM_BOTTOM,
-                  programs.right - programRightEdge, programs.bottom};
-    FillRect(dc, &lower, GetSysColorBrush(COLOR_3DSHADOW));
-}
-
-static void paint_program_separator(HDC dc, RECT band)
-{
-    int height = program_top_edge();
-    if (!height) return;
-    int saved = SaveDC(dc);
-    if (!saved) return;
-    IntersectClipRect(dc, band.left + programLeftEdge, band.top, band.right - programRightEdge,
-                      band.top + height);
-    int join = sidebar_visible() ? SIDEBAR_WIDTH : (band.left + band.right) / 2;
-    RECT left = {band.left, band.top, join, band.bottom};
-    RECT right = {join, band.top, band.right, band.bottom};
-    /* Luna's accent runs toward the join in ProgList and away from it in PlacesList. */
-    draw_panel(dc, left, SPP_PROGLIST, COLOR_WINDOW);
-    draw_panel(dc, right, SPP_PLACESLIST, COLOR_BTNFACE);
-    RestoreDC(dc, saved);
+    draw_panel(dc, programs, SPP_PROGLIST, COLOR_WINDOW);
+    if (!theme) DrawEdge(dc, &programs, EDGE_SUNKEN, BF_RECT);
 }
 
 static COLORREF theme_sample(int part, int fallback)
@@ -1004,14 +1303,72 @@ static void paint_tile_title(HDC dc, const WCHAR *name, RECT rect)
     DrawTextW(dc, name + next, -1, &rect, flags);
 }
 
+static double color_luminance(COLORREF color)
+{
+    double channels[] = {GetRValue(color) / 255.0, GetGValue(color) / 255.0,
+                         GetBValue(color) / 255.0};
+    for (size_t i = 0; i < ARRAYSIZE(channels); ++i)
+        channels[i] = channels[i] <= 0.04045 ? channels[i] / 12.92 :
+                      pow((channels[i] + 0.055) / 1.055, 2.4);
+    return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
+}
+
+static COLORREF recent_label_color(COLORREF background)
+{
+    const COLORREF greens[] = {RGB(0, 96, 64), RGB(128, 240, 176)};
+    double base = color_luminance(background);
+    for (size_t i = 0; i < ARRAYSIZE(greens); ++i) {
+        double ink = color_luminance(greens[i]);
+        double ratio = (max(base, ink) + 0.05) / (min(base, ink) + 0.05);
+        if (ratio >= 4.5) return greens[i];
+    }
+    return base > 0.179 ? RGB(0, 0, 0) : RGB(255, 255, 255);
+}
+
+static COLORREF readable_text(HDC dc, RECT rect, COLORREF preferred, BOOL centered)
+{
+    int x = centered ? (rect.left + rect.right) / 2 : rect.left;
+    COLORREF background = GetPixel(dc, x, max(0, rect.top));
+    if (background == CLR_INVALID) return preferred;
+    double base = color_luminance(background), ink = color_luminance(preferred);
+    if ((max(base, ink) + 0.05) / (min(base, ink) + 0.05) >= 4.5) return preferred;
+    return base > 0.179 ? RGB(0, 0, 0) : RGB(255, 255, 255);
+}
+
+static void paint_recent_label(HDC dc, RECT rect, BOOL centered, BOOL highlighted)
+{
+    HIGHCONTRASTW contrast = {sizeof(contrast), 0, NULL};
+    BOOL highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
+                        (contrast.dwFlags & HCF_HIGHCONTRASTON);
+    int x = centered ? (rect.left + rect.right) / 2 : rect.left;
+    COLORREF background = GetPixel(dc, x, max(0, rect.top));
+    if (background == CLR_INVALID) background = GetSysColor(COLOR_WINDOW);
+    COLORREF previous = SetTextColor(dc, highlighted ? GetSysColor(COLOR_HIGHLIGHTTEXT) :
+                                    highContrast ? GetSysColor(COLOR_WINDOWTEXT) :
+                                    recent_label_color(background));
+    DrawTextW(dc, tr(L"New", L"Новое"), -1, &rect,
+              DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | (centered ? DT_CENTER : 0));
+    SetTextColor(dc, previous);
+}
+
+static BOOL loose_recent(void)
+{
+    for (size_t i = 0; i < count; ++i)
+        if (items[i].topLevel && !items[i].folder && show_item(&items[i]) && items[i].recent)
+            return TRUE;
+    return FALSE;
+}
+
 static void paint_entry(HDC dc, int index, RECT rect)
 {
     const Entry *entry = &entries[index];
-    SetTextColor(dc, panel_text(SPP_PROGLIST, COLOR_WINDOWTEXT));
+    COLORREF text = panel_text(SPP_PROGLIST, COLOR_WINDOWTEXT);
+    SetTextColor(dc, readable_text(dc, rect, text, FALSE));
     if (entry->letter) {
         WCHAR label[] = {entry->letter, 0};
         InflateRect(&rect, 0, -2);
         fill_color(dc, &rect, groupColor);
+        SetTextColor(dc, readable_text(dc, rect, text, FALSE));
         rect.left += 8;
         DrawTextW(dc, label, -1, &rect, DT_SINGLELINE | DT_VCENTER);
         return;
@@ -1044,6 +1401,8 @@ static void paint_entry(HDC dc, int index, RECT rect)
 
     const Item *item = (size_t)entry->item < count ? &items[entry->item] : NULL;
     const WCHAR *name = item ? item->name : tr(L"Other shortcuts", L"Другие ярлыки");
+    BOOL recent = item ? item->recent : loose_recent();
+    BOOL highlighted = hovered == index || focused;
     if (entry->tile) {
         int center = (rect.left + rect.right) / 2;
         int iconTop = rect.top + 4;
@@ -1073,20 +1432,37 @@ static void paint_entry(HDC dc, int index, RECT rect)
         rect.top += titleOffset;
         rect.left += 3;
         rect.right -= 3;
-        paint_tile_title(dc, name, rect);
+        if (!highlighted) SetTextColor(dc, readable_text(dc, rect, text, TRUE));
+        RECT title = rect;
+        TEXTMETRICW metrics;
+        GetTextMetricsW(dc, &metrics);
+        if (recent) title.bottom = title.top + metrics.tmHeight;
+        paint_tile_title(dc, name, title);
+        if (recent) {
+            rect.top = title.bottom;
+            paint_recent_label(dc, rect, TRUE, highlighted);
+        }
     } else {
-        ImageList_Draw(smallIcons, item->smallIcon, dc, rect.left + 7, rect.top + 6, ILD_TRANSPARENT);
+        ImageList_Draw(smallIcons, item->smallIcon, dc, rect.left + 7,
+                       (rect.top + rect.bottom - 16) / 2, ILD_TRANSPARENT);
         rect.left += 31;
         rect.right -= 6;
-        DrawTextW(dc, name, -1, &rect, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (!highlighted) SetTextColor(dc, readable_text(dc, rect, text, FALSE));
+        RECT title = rect;
+        if (recent) {
+            title.top += 4;
+            title.bottom = (rect.top + rect.bottom) / 2;
+            rect.top = title.bottom;
+            paint_recent_label(dc, rect, FALSE, highlighted);
+        }
+        DrawTextW(dc, name, -1, &title, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 }
 
 static RECT program_background(HWND hwnd)
 {
-    RECT background = client(hwnd);
-    if (sidebar_visible()) background.left -= programLeftEdge;
-    background.top -= program_top_edge();
+    RECT background = program_bounds();
+    MapWindowPoints(window, hwnd, (POINT *)&background, 2);
     return background;
 }
 
@@ -1120,25 +1496,25 @@ static void paint_content(HWND hwnd)
             }
         }
     }
-    HDC buffer = CreateCompatibleDC(dc);
-    HBITMAP image = buffer ? CreateCompatibleBitmap(dc, rect.right, rect.bottom) : NULL;
-    HBITMAP previous = image ? SelectObject(buffer, image) : NULL;
-    HDC target = previous ? buffer : dc;
+    HDC target = begin_buffer(&contentBuffer, dc, rect);
+    RECT dirty = paint.rcPaint;
+    /* Text contrast samples pixels inside its entry. Include whole intersecting
+       entries in the memory clip, even when only a fragment was exposed. */
+    for (size_t i = 0; i < entryCount; ++i) {
+        RECT row = entry_rect(&entries[i]), intersection;
+        if (IntersectRect(&intersection, &paint.rcPaint, &row)) UnionRect(&dirty, &dirty, &row);
+    }
+    IntersectClipRect(target, dirty.left, dirty.top, dirty.right, dirty.bottom);
     draw_panel(target, program_background(hwnd), SPP_PROGLIST, COLOR_WINDOW);
     HFONT oldFont = SelectObject(target, menuFont);
     SetBkMode(target, TRANSPARENT);
     for (size_t i = 0; i < entryCount; ++i) {
         RECT row = entry_rect(&entries[i]);
         if (row.top >= rect.bottom) break;
-        if (row.bottom > 0) paint_entry(target, (int)i, row);
+        if (row.bottom > 0 && RectVisible(target, &row)) paint_entry(target, (int)i, row);
     }
     SelectObject(target, oldFont);
-    if (previous) {
-        BitBlt(dc, 0, 0, rect.right, rect.bottom, buffer, 0, 0, SRCCOPY);
-        SelectObject(buffer, previous);
-    }
-    if (image) DeleteObject(image);
-    if (buffer) DeleteDC(buffer);
+    end_buffer(&contentBuffer, dc, target, rect);
     EndPaint(hwnd, &paint);
 }
 
@@ -1161,14 +1537,17 @@ static int edge_entry(int direction)
 static void select_entry(int index)
 {
     if (index < 0) return;
+    int previous = selected;
     selected = index;
     RECT rect = entries[index].rect;
     if (rect.top < scrollY)
         set_scroll(rect.top);
     else if (rect.bottom > scrollY + viewport_height())
         set_scroll(rect.bottom - viewport_height());
-    else
-        InvalidateRect(content, NULL, FALSE);
+    else {
+        invalidate_entry(previous);
+        invalidate_entry(selected);
+    }
 }
 
 static void navigate(UINT key)
@@ -1277,6 +1656,9 @@ static void item_context_menu(int index, POINT point)
             break;
         }
     } else if (context && choice >= SHELL_FIRST && (UINT)(choice - SHELL_FIRST) < shellCount) {
+        WCHAR verb[64] = L"";
+        IContextMenu_GetCommandString(context, choice - SHELL_FIRST, GCS_VERBW, NULL,
+                                     (LPSTR)verb, ARRAYSIZE(verb));
         CMINVOKECOMMANDINFOEX invoke = {0};
         invoke.cbSize = sizeof(invoke);
         invoke.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
@@ -1287,6 +1669,13 @@ static void item_context_menu(int index, POINT point)
         hide_menu();
         if (FAILED(IContextMenu_InvokeCommand(context, (CMINVOKECOMMANDINFO *)&invoke)))
             MessageBoxW(NULL, item.name, tr(L"Windows could not run the selected command", L"Не удалось выполнить команду"), MB_ICONERROR);
+        else if (!lstrcmpiW(verb, L"open") || !lstrcmpiW(verb, L"runas")) {
+            for (size_t i = 0; i < count; ++i)
+                if (!lstrcmpiW(items[i].path, item.path)) {
+                    mark_used(&items[i]);
+                    break;
+                }
+        }
     }
     if (context) IContextMenu_Release(context);
 }
@@ -1312,7 +1701,7 @@ static LRESULT CALLBACK content_proc(HWND hwnd, UINT message, WPARAM wParam, LPA
         return DLGC_WANTARROWS;
     case WM_SETFOCUS:
     case WM_KILLFOCUS:
-        InvalidateRect(hwnd, NULL, FALSE);
+        invalidate_entry(selected);
         return 0;
     case WM_MOUSEWHEEL:
         scroll_wheel(wParam);
@@ -1339,16 +1728,17 @@ static LRESULT CALLBACK content_proc(HWND hwnd, UINT message, WPARAM wParam, LPA
         POINT point;
         int index = update_shortcut_drag(hwnd, lParam, &point) ? -1 : hit_entry(lParam);
         if (index != hovered) {
+            invalidate_entry(hovered);
             hovered = index;
-            InvalidateRect(hwnd, NULL, FALSE);
+            invalidate_entry(hovered);
         }
         TRACKMOUSEEVENT tracking = {sizeof(tracking), TME_LEAVE, hwnd, 0};
         TrackMouseEvent(&tracking);
         return 0;
     }
     case WM_MOUSELEAVE:
+        invalidate_entry(hovered);
         hovered = -1;
-        InvalidateRect(hwnd, NULL, FALSE);
         return 0;
     case WM_LBUTTONDOWN:
         if (IsWindowVisible(folderCard)) {
@@ -1357,13 +1747,15 @@ static LRESULT CALLBACK content_proc(HWND hwnd, UINT message, WPARAM wParam, LPA
         } else {
             pressedEntry = hit_entry(lParam);
         }
+        invalidate_entry(selected);
+        invalidate_entry(hovered);
         selected = hovered = pressedEntry;
+        invalidate_entry(selected);
         SetFocus(hwnd);
         if (pressedEntry >= 0) {
             start_shortcut_drag(hwnd, entries[pressedEntry].item, lParam);
             if (GetCapture() != hwnd) SetCapture(hwnd);
         }
-        InvalidateRect(hwnd, NULL, FALSE);
         return 0;
     case WM_LBUTTONUP: {
         int pressed = pressedEntry;
@@ -1515,6 +1907,7 @@ static void update_catalog(void)
         scan_folder(roots[i], programs, L"");
     }
     if (count) qsort(items, count, sizeof(*items), compare_items);
+    update_recent();
     if (seedDefaultPins && (roots[0][0] || roots[1][0])) seed_default_pins();
     build_previews();
     ListView_SetImageList(folderList, largeIcons, LVSIL_NORMAL);
@@ -1562,6 +1955,38 @@ static BOOL is_native_start(HWND hwnd)
     return shellPid && shellPid == windowPid;
 }
 
+static BOOL taskbar_popup_active(HWND taskbar, HWND *owner)
+{
+    DWORD shellProcess = 0;
+    DWORD shellThread = GetWindowThreadProcessId(taskbar, &shellProcess);
+    if (!shellThread) return FALSE;
+
+    GUITHREADINFO info = {0};
+    info.cbSize = sizeof(info);
+    if (GetGUIThreadInfo(shellThread, &info) && (info.flags & GUI_POPUPMENUMODE)) {
+        if (owner) *owner = info.hwndMenuOwner ? info.hwndMenuOwner : taskbar;
+        return TRUE;
+    }
+
+    /* Explorer can create the popup on another thread. Match its process so
+       menus belonging to ordinary applications do not block StartXP. */
+    HWND popup = NULL;
+    while ((popup = FindWindowExW(NULL, popup, MAKEINTATOM(32768), NULL)) != NULL) {
+        if (!IsWindowVisible(popup)) continue;
+        DWORD process = 0;
+        DWORD thread = GetWindowThreadProcessId(popup, &process);
+        if (process != shellProcess) continue;
+        if (owner) {
+            HWND popupOwner = GetWindow(popup, GW_OWNER);
+            if (GetGUIThreadInfo(thread, &info) && info.hwndMenuOwner)
+                popupOwner = info.hwndMenuOwner;
+            *owner = popupOwner ? popupOwner : taskbar;
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
 static void CALLBACK observe_foreground(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
                                        LONG object, LONG child, DWORD thread, DWORD time)
 {
@@ -1574,33 +1999,133 @@ static void CALLBACK observe_foreground(HWINEVENTHOOK hook, DWORD event, HWND hw
     if (hwnd && hwnd != window) PostMessageW(window, CHECK_FOREGROUND, (WPARAM)hwnd, 0);
 }
 
+/* Keep the launcher topmost, but below the shell's existing topmost windows.
+   Inserting only our window preserves Explorer's own styles and relative order. */
+static void order_below_shell(void)
+{
+    if (!IsWindowVisible(window)) return;
+    HWND taskbar = FindWindowW(L"Shell_TrayWnd", NULL);
+    DWORD shellProcess = 0;
+    if (!taskbar || !GetWindowThreadProcessId(taskbar, &shellProcess)) return;
+    HWND lastShell = NULL;
+    BOOL passedMenu = FALSE, needsMove = FALSE;
+    for (HWND current = GetTopWindow(NULL); current;
+         current = GetWindow(current, GW_HWNDNEXT)) {
+        if (!(GetWindowLongW(current, GWL_EXSTYLE) & WS_EX_TOPMOST)) break;
+        if (current == window) passedMenu = TRUE;
+        DWORD process = 0;
+        GetWindowThreadProcessId(current, &process);
+        if (process == shellProcess && IsWindowVisible(current)) {
+            lastShell = current;
+            if (passedMenu) needsMove = TRUE;
+        }
+    }
+    if (needsMove && lastShell)
+        SetWindowPos(window, lastShell, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+static void CALLBACK observe_shell_order(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
+                                         LONG object, LONG child, DWORD thread, DWORD time)
+{
+    (void)hook; (void)event; (void)object; (void)child; (void)thread; (void)time;
+    if (!hwnd || !IsWindowVisible(window)) return;
+    HWND taskbar = FindWindowW(L"Shell_TrayWnd", NULL);
+    DWORD shellProcess = 0, process = 0;
+    if (taskbar) GetWindowThreadProcessId(taskbar, &shellProcess);
+    GetWindowThreadProcessId(hwnd, &process);
+    if (shellProcess && shellProcess == process)
+        PostMessageW(window, ORDER_MENU, 0, 0);
+}
+
+static RECT taskbar_work_area(RECT work, RECT monitor, RECT bar)
+{
+    RECT intersection;
+    if (!IntersectRect(&intersection, &monitor, &bar)) return work;
+    int width = bar.right - bar.left, height = bar.bottom - bar.top;
+    RECT available = work;
+    if (width >= height) {
+        int thickness = min(height, monitor.bottom - monitor.top - 1);
+        if (bar.top + height / 2 < monitor.top + (monitor.bottom - monitor.top) / 2)
+            available.top = max(available.top, max(bar.bottom, monitor.top + thickness));
+        else
+            available.bottom = min(available.bottom, min(bar.top, monitor.bottom - thickness));
+    } else {
+        int thickness = min(width, monitor.right - monitor.left - 1);
+        if (bar.left + width / 2 < monitor.left + (monitor.right - monitor.left) / 2)
+            available.left = max(available.left, max(bar.right, monitor.left + thickness));
+        else
+            available.right = min(available.right, min(bar.left, monitor.right - thickness));
+    }
+    return available.right > available.left && available.bottom > available.top ? available : work;
+}
+
+static RECT classic_taskbar_contact(RECT work, RECT monitor, RECT bar, SIZE frame)
+{
+    /* Explorer may reserve a few pixels past the tray's actual rectangle.
+       Close that seam only when the tray is fully docked, allowing frame padding. */
+    if (bar.right - bar.left >= bar.bottom - bar.top) {
+        if (bar.left > work.left || bar.right < work.right) return work;
+        if (bar.bottom >= monitor.bottom && bar.bottom - monitor.bottom <= frame.cy &&
+            bar.top < monitor.bottom &&
+            bar.top > work.bottom && bar.top - work.bottom <= frame.cy)
+            work.bottom = bar.top;
+        else if (bar.top <= monitor.top && monitor.top - bar.top <= frame.cy &&
+                 bar.bottom > monitor.top &&
+                 bar.bottom < work.top && work.top - bar.bottom <= frame.cy)
+            work.top = bar.bottom;
+    } else {
+        if (bar.top > work.top || bar.bottom < work.bottom) return work;
+        if (bar.right >= monitor.right && bar.right - monitor.right <= frame.cx &&
+            bar.left < monitor.right &&
+            bar.left > work.right && bar.left - work.right <= frame.cx)
+            work.right = bar.left;
+        else if (bar.left <= monitor.left && monitor.left - bar.left <= frame.cx &&
+                 bar.right > monitor.left &&
+                 bar.right < work.left && work.left - bar.right <= frame.cx)
+            work.left = bar.right;
+    }
+    return work;
+}
+
 static void open_menu(void)
 {
     if (contextMenuOpen || settingsOpen || IsWindowVisible(window) ||
         is_native_start(GetForegroundWindow()) ||
         is_native_start(FindWindowW(L"DV2ControlHost", NULL))) return;
     HWND taskbar = FindWindowW(L"Shell_TrayWnd", NULL);
+    if (taskbar_popup_active(taskbar, NULL)) return;
     HWND button = start_button(taskbar);
     MONITORINFO monitor = {sizeof(monitor), {0}, {0}, 0};
     POINT origin = {0, 0};
     HMONITOR display = taskbar ? MonitorFromWindow(taskbar, MONITOR_DEFAULTTOPRIMARY) :
                                  MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
     if (!GetMonitorInfoW(display, &monitor)) return;
-    RECT work = monitor.rcWork, anchor;
+    RECT work = monitor.rcWork, anchor, tray;
+    BOOL trayVisible = IsWindowVisible(taskbar) && GetWindowRect(taskbar, &tray);
+    if (trayVisible) {
+        work = taskbar_work_area(work, monitor.rcMonitor, tray);
+        if (!theme) {
+            SIZE frame = {GetSystemMetrics(SM_CXSIZEFRAME), GetSystemMetrics(SM_CYSIZEFRAME)};
+            work = classic_taskbar_contact(work, monitor.rcMonitor, tray, frame);
+        }
+    }
     int width = min(menuWidth, work.right - work.left);
     int height = min(menuHeight, work.bottom - work.top);
     int x = work.left, y = work.bottom - height;
     if (GetWindowRect(button ? button : taskbar, &anchor)) {
-        RECT tray;
         /* Classic Explorer insets the button within a horizontal taskbar. */
-        BOOL alignToWorkArea = !theme && GetWindowRect(taskbar, &tray) &&
+        BOOL alignToWorkArea = !theme && trayVisible &&
                                tray.right - tray.left >= tray.bottom - tray.top;
         if (!alignToWorkArea) x = max(work.left, min(anchor.left, work.right - width));
         if (anchor.top < work.top || anchor.right <= work.left || anchor.left >= work.right)
             y = max(work.top, min(anchor.top, work.bottom - height));
     }
     refresh_account(refreshPictureOnOpen);
+    update_recent();
+    refresh(FALSE);
     openingMenu = TRUE;
+    /* Stay above applications; restore shell priority after foreground activation. */
     SetWindowPos(window, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
     if (GetWindowTextLengthW(search)) SetWindowTextW(search, L"");
     set_scroll(0);
@@ -1610,7 +2135,8 @@ static void open_menu(void)
     passiveForeground = current == window ? NULL : current;
     if (current == window) SetFocus(search);
     openingMenu = FALSE;
-    RedrawWindow(window, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    order_below_shell();
+    RedrawWindow(window, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
 static void toggle_menu(void)
@@ -1652,10 +2178,20 @@ static LRESULT CALLBACK mouse_hook(int code, WPARAM message, LPARAM data)
                     HWND target = WindowFromPoint(point);
                     BOOL hit = target == button || target == taskbar ||
                                (target && GetAncestor(target, GA_ROOT) == taskbar);
-                    if (hit && !is_native_start(FindWindowW(L"DV2ControlHost", NULL)) &&
-                        PostMessageW(window, TOGGLE, 0, 0)) {
-                        interceptedClick = TRUE;
-                        return 1;
+                    if (hit) {
+                        HWND owner;
+                        if (taskbar_popup_active(taskbar, &owner)) {
+                            /* Cancel the shell popup explicitly. A forwarded click could
+                               both dismiss it and invoke Explorer's own Start button. */
+                            PostMessageW(owner, WM_CANCELMODE, 0, 0);
+                            interceptedClick = TRUE;
+                            return 1;
+                        }
+                        if (!is_native_start(FindWindowW(L"DV2ControlHost", NULL)) &&
+                            PostMessageW(window, TOGGLE, 0, 0)) {
+                            interceptedClick = TRUE;
+                            return 1;
+                        }
                     }
                 }
             }
@@ -1756,6 +2292,35 @@ static HWND control(const WCHAR *type, const WCHAR *title, DWORD style, int id)
     return child;
 }
 
+static RECT folder_caption_bounds(int width)
+{
+    return (RECT){0, 0, width, cardFrameY + cardCaptionHeight};
+}
+
+static BOOL draw_folder_window_part(HDC dc, int part, int state, const RECT *bounds)
+{
+    // Some XP themes define the image on the part and inherit it for its states.
+    return folderWindowTheme &&
+           SUCCEEDED(DrawThemeBackground(folderWindowTheme, dc, part, state, bounds, NULL));
+}
+
+static COLORREF paint_folder_caption(HDC dc, RECT caption)
+{
+    FillRect(dc, &caption, GetSysColorBrush(COLOR_ACTIVECAPTION));
+    COLORREF ink = GetSysColor(COLOR_CAPTIONTEXT);
+    if (draw_folder_window_part(dc, WP_SMALLCAPTION, CS_ACTIVE, &caption)) {
+        COLORREF themed;
+        if (SUCCEEDED(GetThemeColor(folderWindowTheme, WP_SMALLCAPTION, CS_ACTIVE, TMT_TEXTCOLOR, &themed)))
+            ink = themed;
+    } else {
+        caption.left += cardFrameX;
+        caption.right -= cardFrameX;
+        caption.top += cardFrameY;
+        DrawCaption(folderCard, dc, &caption, DC_ACTIVE | DC_GRADIENT | DC_SMALLCAP);
+    }
+    return ink;
+}
+
 static LRESULT CALLBACK folder_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
     if (message == WM_COMMAND || message == WM_NOTIFY || message == WM_DRAWITEM)
@@ -1763,60 +2328,51 @@ static LRESULT CALLBACK folder_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
     if (message == WM_ERASEBKGND) return 1;
     if (message == WM_PAINT) {
         PAINTSTRUCT paint;
-        HDC dc = BeginPaint(hwnd, &paint);
+        HDC screen = BeginPaint(hwnd, &paint);
         RECT rect = client(hwnd);
+        HDC dc = folderPage ? screen : begin_buffer(&folderBuffer, screen, rect);
         FillRect(dc, &rect, GetSysColorBrush(COLOR_WINDOW));
-        int titleTop = folderPage ? 34 : 0;
-        int titleBottom = folderPage ? 68 : CARD_CAPTION;
-        COLORREF titleColor = GetSysColor(folderPage ? COLOR_WINDOWTEXT : COLOR_CAPTIONTEXT);
+        int titleTop = folderPage ? 34 : cardFrameY;
+        int titleBottom = folderPage ? 68 : cardFrameY + cardCaptionHeight;
+        int iconX = folderPage ? 14 : cardFrameX + CARD_TITLE_PAD;
+        if (!folderPage && IsWindowVisible(folderBack)) iconX += cardCaptionButton.cx + CARD_TITLE_PAD;
+        COLORREF titleColor = GetSysColor(COLOR_WINDOWTEXT);
         if (!folderPage) {
-            RECT caption = {0, 0, rect.right, CARD_CAPTION};
-            RECT left = {0, CARD_CAPTION, 3, rect.bottom};
-            RECT right = {rect.right - 3, CARD_CAPTION, rect.right, rect.bottom};
-            RECT bottom = {0, rect.bottom - 3, rect.right, rect.bottom};
-            FillRect(dc, &caption, GetSysColorBrush(COLOR_ACTIVECAPTION));
-            BOOL themed = draw_theme(folderWindowTheme, dc, WP_SMALLCAPTION, CS_ACTIVE, &caption);
-            if (themed) {
-                FillRect(dc, &left, GetSysColorBrush(COLOR_ACTIVEBORDER));
-                FillRect(dc, &right, GetSysColorBrush(COLOR_ACTIVEBORDER));
-                FillRect(dc, &bottom, GetSysColorBrush(COLOR_ACTIVEBORDER));
-                draw_theme(folderWindowTheme, dc, WP_SMALLFRAMELEFT, FS_ACTIVE, &left);
-                draw_theme(folderWindowTheme, dc, WP_SMALLFRAMERIGHT, FS_ACTIVE, &right);
-                draw_theme(folderWindowTheme, dc, WP_SMALLFRAMEBOTTOM, FS_ACTIVE, &bottom);
-                COLORREF themedText;
-                if (SUCCEEDED(GetThemeColor(folderWindowTheme, WP_SMALLCAPTION, CS_ACTIVE,
-                                             TMT_TEXTCOLOR, &themedText)))
-                    titleColor = themedText;
-            } else {
-                DrawEdge(dc, &rect, EDGE_RAISED, BF_RECT);
-            }
-            if (IsWindowVisible(folderBack)) {
-                RECT footer = {3, rect.bottom - CARD_FOOTER, rect.right - 3, rect.bottom - 3};
-                FillRect(dc, &footer, GetSysColorBrush(COLOR_BTNFACE));
-                DrawEdge(dc, &footer, EDGE_ETCHED, BF_TOP);
-            }
+            RECT left = {0, titleBottom, cardFrameX, rect.bottom - cardFrameY};
+            RECT right = {rect.right - cardFrameX, titleBottom, rect.right, rect.bottom - cardFrameY};
+            RECT bottom = {0, rect.bottom - cardFrameY, rect.right, rect.bottom};
+            FillRect(dc, &rect, GetSysColorBrush(COLOR_BTNFACE));
+            RECT interior = {cardFrameX, titleBottom, right.left, bottom.top};
+            FillRect(dc, &interior, GetSysColorBrush(COLOR_WINDOW));
+            BOOL leftDrawn = draw_folder_window_part(dc, WP_SMALLFRAMELEFT, FS_ACTIVE, &left);
+            BOOL rightDrawn = draw_folder_window_part(dc, WP_SMALLFRAMERIGHT, FS_ACTIVE, &right);
+            BOOL bottomDrawn = draw_folder_window_part(dc, WP_SMALLFRAMEBOTTOM, FS_ACTIVE, &bottom);
+            titleColor = paint_folder_caption(dc, folder_caption_bounds(rect.right));
+            if (!leftDrawn || !rightDrawn || !bottomDrawn) DrawEdge(dc, &rect, EDGE_RAISED, BF_RECT);
         } else {
             RECT rule = {14, titleBottom, rect.right - 14, titleBottom + 1};
             FillRect(dc, &rule, GetSysColorBrush(COLOR_3DSHADOW));
         }
         if (folderIcon >= 0)
-            ImageList_Draw(smallIcons, folderIcon, dc, 14, (titleTop + titleBottom - 16) / 2, ILD_TRANSPARENT);
-        RECT title = {folderIcon >= 0 ? 37 : 14, titleTop,
-                      rect.right - (folderPage ? 14 : CARD_CLOSE_WIDTH + 18), titleBottom};
-        HFONT titleFont = folderPage ? folderFont : headingFont;
+            ImageList_Draw(smallIcons, folderIcon, dc, iconX,
+                           (titleTop + titleBottom - 16) / 2, ILD_TRANSPARENT);
+        RECT title = {iconX + (folderIcon >= 0 ? (folderPage ? 23 : 21) : 0), titleTop,
+                      rect.right - (folderPage ? 14 : cardFrameX + cardCaptionButton.cx + 2 * CARD_TITLE_PAD), titleBottom};
+        HFONT titleFont = folderPage ? folderFont : folderCaptionFont;
         HFONT oldFont = SelectObject(dc, titleFont ? titleFont : menuFont);
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, titleColor);
         DrawTextW(dc, folderCaption, -1, &title,
                   DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (folderEmpty) {
-            int bottom = !folderPage && IsWindowVisible(folderBack) ? CARD_FOOTER : CARD_INSET;
+            int bottom = folderPage ? CARD_INSET : cardFrameY + CARD_CONTENT_PAD;
             RECT empty = {14, titleBottom + 5, rect.right - 14, rect.bottom - bottom};
             SelectObject(dc, menuFont);
             SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
             DrawTextW(dc, tr(L"No shortcuts", L"Нет ярлыков"), -1, &empty, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
         }
         SelectObject(dc, oldFont);
+        if (!folderPage) end_buffer(&folderBuffer, screen, dc, rect);
         EndPaint(hwnd, &paint);
         return 0;
     }
@@ -1921,10 +2477,46 @@ static void folder_tile_label(HDC dc, const WCHAR *name, int maxWidth, WCHAR out
     lstrcpyW(output + fit, L"...");
 }
 
+static BOOL folder_label_fits(HDC dc, WCHAR *label, int width, int height)
+{
+    RECT measure = {0, 0, width, 0};
+    DrawTextW(dc, label, -1, &measure, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL);
+    return measure.right <= width && measure.bottom <= height;
+}
+
+static void wrap_folder_label(HDC dc, const WCHAR *name, int width, int height, WCHAR *label)
+{
+    lstrcpynW(label, name, MAX_PATH);
+    if (!dc || folder_label_fits(dc, label, width, height)) return;
+
+    int low = 0, high = min(lstrlenW(label), MAX_PATH - 4);
+    while (low < high) {
+        int mid = low + (high - low + 1) / 2;
+        memcpy(label, name, mid * sizeof(*label));
+        lstrcpyW(label + mid, L"...");
+        if (folder_label_fits(dc, label, width, height)) low = mid;
+        else high = mid - 1;
+    }
+    if (low && name[low - 1] >= 0xd800 && name[low - 1] <= 0xdbff) --low;
+    while (low && name[low - 1] == L' ') --low;
+    memcpy(label, name, low * sizeof(*label));
+    lstrcpyW(label + low, L"...");
+}
+
+static BOOL visible_in_folder(const Item *item)
+{
+    return show_item(item) && (looseFolder ? item->topLevel && !item->folder :
+                                            belongs_to_folder(item, openFolder));
+}
+
 static void show_folder(int index, int direction)
 {
     BOOL nested = folderPage && IsWindowVisible(folderCard);
     if (direction && folderSlideWidth && nested) return;
+    if (index >= 0 && (size_t)index < count) {
+        mark_used(&items[index]);
+        InvalidateRect(content, NULL, FALSE);
+    }
     stop_folder_slide();
     if (nested && direction) {
         BOOL animate = TRUE;
@@ -1948,26 +2540,52 @@ static void show_folder(int index, int direction)
     lstrcpyW(folderCaption, looseFolder ? tr(L"Other shortcuts", L"Другие ярлыки") : name ? name + 1 : openFolder);
     if (folderPage) ShowScrollBar(content, SB_VERT, FALSE);
     RECT rect = client(content);
-    int width = folderPage ? rect.right : min(442, max(1, rect.right - 2 * CARD_MARGIN));
-    int rowHeight = iconSize + (folderPage ? 42 : 34);
-    int usableWidth = max(1, width - 2 * CARD_INSET - 4 - GetSystemMetrics(SM_CXVSCROLL));
-    int columns = max(1, usableWidth / max(tileWidth, 76));
-    int columnWidth = max(1, usableWidth / columns);
-    ListView_SetIconSpacing(folderList, columnWidth, rowHeight);
     HDC labels = GetDC(folderList);
     HFONT previousFont = labels ? SelectObject(labels, menuFont) : NULL;
+    TEXTMETRICW metrics = {0};
+    if (labels) GetTextMetricsW(labels, &metrics);
+    int rowHeight = iconSize + (folderPage ? 60 : max(48, metrics.tmHeight * 3 + 9));
+    int inset = folderPage ? CARD_INSET : cardFrameX + CARD_CONTENT_PAD;
+    int listBottom = folderPage ? CARD_INSET : cardFrameY + CARD_CONTENT_PAD;
+    int listTop = folderPage ? PAGE_LIST_TOP : cardFrameY + cardCaptionHeight + CARD_CONTENT_PAD;
+    int width = rect.right;
+    int spacing = max(tileWidth, 76);
+    int scrollbar = GetSystemMetrics(SM_CXVSCROLL);
+    int maxHeight = max(1, rect.bottom - 2 * CARD_MARGIN);
+    int visibleRows = max(1, min(4, (maxHeight - listTop - listBottom - 4) / rowHeight));
+    int columns, columnWidth;
+    if (folderPage) {
+        int usableWidth = max(1, width - 2 * inset - 4 - scrollbar);
+        columns = max(1, usableWidth / spacing);
+        columnWidth = max(1, usableWidth / columns);
+    } else {
+        int total = 0;
+        for (size_t i = 0; i < count; ++i)
+            if (visible_in_folder(&items[i])) ++total;
+        int maxWidth = min(CARD_MAX_WIDTH, max(1, rect.right - 2 * CARD_MARGIN));
+        int preferred = total <= 1 ? max(spacing, 156) : max(spacing, 102);
+        int padding = 2 * inset + 4;
+        columns = min(max(1, total), min(4, max(1, (maxWidth - padding) / preferred)));
+        int reserve = total > columns * visibleRows ? scrollbar : 0;
+        width = min(maxWidth, columns * preferred + padding + reserve);
+        columnWidth = max(1, (width - padding - reserve) / columns);
+    }
+    LONG style = GetWindowLongW(folderList, GWL_STYLE);
+    LONG labelStyle = folderPage ? style | LVS_NOLABELWRAP : style & ~LVS_NOLABELWRAP;
+    if (labelStyle != style) SetWindowLongW(folderList, GWL_STYLE, labelStyle);
+    ListView_SetIconSpacing(folderList, columnWidth, rowHeight);
     SendMessageW(folderList, WM_SETREDRAW, FALSE, 0);
     ListView_DeleteAllItems(folderList);
     for (size_t i = 0; i < count; ++i) {
         Item *item = &items[i];
-        if (!show_item(item)) continue;
-        if (looseFolder ? !item->topLevel || item->folder : !belongs_to_folder(item, openFolder))
-            continue;
+        if (!visible_in_folder(item)) continue;
         LVITEMW row = {0};
         row.mask = LVIF_TEXT | LVIF_IMAGE | LVIF_PARAM;
         row.iItem = ListView_GetItemCount(folderList);
         WCHAR label[MAX_PATH];
-        folder_tile_label(labels, item->name, max(1, columnWidth - 14), label);
+        int labelWidth = max(1, columnWidth - 14);
+        if (folderPage) folder_tile_label(labels, item->name, labelWidth, label);
+        else wrap_folder_label(labels, item->name, labelWidth, 2 * metrics.tmHeight, label);
         row.pszText = label;
         row.iImage = item->icon;
         row.lParam = (LPARAM)i;
@@ -1982,27 +2600,30 @@ static void show_folder(int index, int direction)
         ListView_SetItemState(folderList, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
     int rows = max(1, (ListView_GetItemCount(folderList) + columns - 1) / columns);
     BOOL hasParent = name && !looseFolder;
-    int listTop = folderPage ? PAGE_LIST_TOP : CARD_LIST_TOP;
-    int listBottom = !folderPage && hasParent ? CARD_FOOTER : CARD_INSET;
-    int bodyHeight = folderEmpty ? 44 : min(4, rows) * rowHeight + 4;
-    int height = folderPage ? rect.bottom :
-                 min(max(1, rect.bottom - 2 * CARD_MARGIN), listTop + bodyHeight + listBottom);
+    int bodyHeight = folderEmpty ? 38 : min(visibleRows, rows) * rowHeight + 4;
+    int height = folderPage ? rect.bottom : min(maxHeight, listTop + bodyHeight + listBottom);
     BOOL animate = folderPage && direction != 0;
     int x = folderPage ? direction * width : (rect.right - width) / 2;
     int y = folderPage ? 0 : (rect.bottom - height) / 2;
     ShowWindow(view, SW_HIDE);
     ShowWindow(pinsToggle, SW_HIDE);
     SetWindowPos(folderCard, HWND_TOP, x, y, width, height, SWP_NOACTIVATE | SWP_NOREDRAW);
-    MoveWindow(folderClose, width - CARD_CLOSE_WIDTH - 8, 4, CARD_CLOSE_WIDTH, 23, TRUE);
-    MoveWindow(folderBack, CARD_INSET, folderPage ? 7 : height - 29, 72, 22, TRUE);
+    int captionButtonY = cardFrameY + (cardCaptionHeight - cardCaptionButton.cy) / 2;
+    MoveWindow(folderClose, width - cardFrameX - CARD_TITLE_PAD - cardCaptionButton.cx,
+               captionButtonY, cardCaptionButton.cx, cardCaptionButton.cy, TRUE);
+    MoveWindow(folderBack, folderPage ? CARD_INSET : cardFrameX + CARD_TITLE_PAD,
+               folderPage ? 7 : captionButtonY, folderPage ? 72 : cardCaptionButton.cx,
+               folderPage ? 22 : cardCaptionButton.cy, TRUE);
 
     ShowWindow(folderClose, folderPage ? SW_HIDE : SW_SHOWNA);
     ShowWindow(folderBack, folderPage || hasParent ? SW_SHOWNA : SW_HIDE);
-    MoveWindow(folderList, CARD_INSET, listTop, max(1, width - 2 * CARD_INSET),
+    if (!folderPage) ShowScrollBar(folderList, SB_BOTH, FALSE);
+    MoveWindow(folderList, inset, listTop, max(1, width - 2 * inset),
                max(1, height - listTop - listBottom), TRUE);
     ListView_Arrange(folderList, LVA_DEFAULT);
     SendMessageW(folderList, WM_SETREDRAW, TRUE, 0);
     ShowWindow(folderList, folderEmpty ? SW_HIDE : SW_SHOWNA);
+    if (!folderEmpty) ListView_EnsureVisible(folderList, 0, FALSE);
     ShowWindow(folderCard, SW_SHOWNOACTIVATE);
     InvalidateRect(content, NULL, FALSE);
     RedrawWindow(folderCard, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
@@ -2035,6 +2656,33 @@ static int folder_item_index(int rowIndex)
         (size_t)row.lParam >= count)
         return -1;
     return (int)row.lParam;
+}
+
+static LRESULT paint_folder_recent(NMLVCUSTOMDRAW *draw)
+{
+    if (draw->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYPOSTPAINT;
+    if (draw->nmcd.dwDrawStage != CDDS_POSTPAINT) return CDRF_DODEFAULT;
+    HDC dc = draw->nmcd.hdc;
+    int saved = SaveDC(dc);
+    SelectObject(dc, menuFont);
+    SetBkMode(dc, TRANSPARENT);
+    int spacing = LOWORD(SendMessageW(folderList, LVM_GETITEMSPACING, FALSE, 0));
+    RECT viewport = client(folderList);
+    for (int row = 0; row < ListView_GetItemCount(folderList); ++row) {
+        int index = folder_item_index(row);
+        RECT label;
+        if (index < 0 || !items[index].recent ||
+            !ListView_GetItemRect(folderList, row, &label, LVIR_LABEL)) continue;
+        int center = (label.left + label.right) / 2;
+        label.left = center - spacing / 2 + 7;
+        label.right = center + spacing / 2 - 7;
+        label.top = label.bottom;
+        label.bottom += 18;
+        if (label.top < viewport.bottom && label.bottom > viewport.top)
+            paint_recent_label(dc, label, TRUE, FALSE);
+    }
+    RestoreDC(dc, saved);
+    return CDRF_DODEFAULT;
 }
 
 static void activate_folder_item(int rowIndex)
@@ -2244,54 +2892,199 @@ static HBITMAP load_luna_bitmap(const WCHAR *name)
     return image;
 }
 
-static BOOL session_strip(SIZE strip, int *cell)
+static BOOL valid_session_size(SIZE size)
 {
-    if (strip.cx <= 0 || strip.cy <= 0 || strip.cx % 3 != 0 ||
-        strip.cx / 3 > 40 || strip.cy > 26)
-        return FALSE;
-    *cell = strip.cx / 3;
-    return TRUE;
+    return size.cx > 0 && size.cx <= 288 && size.cx % 3 == 0 &&
+           size.cy > 0 && size.cy <= 96;
 }
 
-static void paint_session_icon(HDC dc, RECT row, BOOL logoff, BOOL active)
+static SIZE session_resource_size(HMODULE style, int state)
+{
+    SIZE size = {0};
+    WCHAR name[MAX_PATH];
+    if (FAILED(GetThemeFilename(theme, SPP_LOGOFFBUTTONS, state, TMT_IMAGEFILE,
+                                name, ARRAYSIZE(name))))
+        return size;
+    /* XP .msstyles encode relative image filenames as bitmap resource names. */
+    for (WCHAR *c = name; *c; ++c)
+        if (*c == L'\\' || *c == L'/' || *c == L'.') *c = L'_';
+    CharUpperBuffW(name, lstrlenW(name));
+    HBITMAP bitmap = LoadBitmapW(style, name);
+    if (bitmap) {
+        BITMAP info;
+        if (GetObjectW(bitmap, sizeof(info), &info))
+            size = (SIZE){info.bmWidth, info.bmHeight};
+        DeleteObject(bitmap);
+    }
+    return size;
+}
+
+static HBITMAP load_classic_session_strip(HMODULE explorer, int id)
+{
+    HBITMAP source = LoadBitmapW(explorer, MAKEINTRESOURCEW(id));
+    if (!source) return NULL;
+    BITMAP dimensions;
+    HBITMAP image = NULL;
+    if (GetObjectW(source, sizeof(dimensions), &dimensions) &&
+        valid_session_size((SIZE){dimensions.bmWidth, dimensions.bmHeight})) {
+        int width = dimensions.bmWidth, height = dimensions.bmHeight;
+        BITMAPINFO format = {0};
+        format.bmiHeader.biSize = sizeof(format.bmiHeader);
+        format.bmiHeader.biWidth = width;
+        format.bmiHeader.biHeight = -height;
+        format.bmiHeader.biPlanes = 1;
+        format.bmiHeader.biBitCount = 32;
+        format.bmiHeader.biCompression = BI_RGB;
+        DWORD *pixels = NULL;
+        image = CreateDIBSection(classicSessionDC, &format, DIB_RGB_COLORS, (void **)&pixels, NULL, 0);
+        if (image && GetDIBits(classicSessionDC, source, 0, height, pixels, &format, DIB_RGB_COLORS) == height) {
+            /* The white margins are transparent. Keep the white key and power
+               symbols inside each tile opaque. AlphaBlend expects premultiplied RGB. */
+            int cell = width / 3;
+            for (int y = 0; y < height; ++y) {
+                for (int tile = 0; tile < 3; ++tile) {
+                    DWORD *row = pixels + y * width + tile * cell;
+                    int left = 0, right = cell;
+                    while (left < right && (row[left] & 0xffffff) == 0xffffff) row[left++] = 0;
+                    while (right > left && (row[right - 1] & 0xffffff) == 0xffffff) row[--right] = 0;
+                    for (int x = left; x < right; ++x) row[x] |= 0xff000000;
+                }
+            }
+        } else if (image) {
+            DeleteObject(image);
+            image = NULL;
+        }
+    }
+    DeleteObject(source);
+    return image;
+}
+
+static void load_classic_session_buttons(void)
+{
+    WCHAR path[MAX_PATH];
+    const WCHAR suffix[] = L"\\explorer.exe";
+    UINT length = GetWindowsDirectoryW(path, ARRAYSIZE(path));
+    if (!length || length > ARRAYSIZE(path) - ARRAYSIZE(suffix)) return;
+    lstrcatW(path, suffix);
+    HMODULE explorer = LoadLibraryExW(path, NULL, LOAD_LIBRARY_AS_DATAFILE);
+    if (!explorer) return;
+    classicSessionDC = CreateCompatibleDC(NULL);
+    if (classicSessionDC) {
+        classicSessionImages[0] = load_classic_session_strip(explorer, 7010);
+        classicSessionImages[1] = load_classic_session_strip(explorer, 7011);
+    }
+    FreeLibrary(explorer);
+}
+
+static BOOL draw_classic_session_icon(HDC dc, RECT row, int index, BOOL hot)
+{
+    HBITMAP image = classicSessionImages[hot];
+    if (!image && hot) image = classicSessionImages[0];
+    if (!image) return FALSE;
+    BITMAP dimensions;
+    if (!GetObjectW(image, sizeof(dimensions), &dimensions)) return FALSE;
+    int cell = dimensions.bmWidth / 3, height = dimensions.bmHeight;
+    HBITMAP old = SelectObject(classicSessionDC, image);
+    if (!old) return FALSE;
+    int x = row.left + (row.right - row.left - cell) / 2;
+    int y = row.top + (row.bottom - row.top - height) / 2;
+    BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    BOOL painted = AlphaBlend(dc, x, y, cell, height,
+                              classicSessionDC, cell * index, 0, cell, height, blend);
+    SelectObject(classicSessionDC, old);
+    return painted;
+}
+
+static void measure_session_buttons(void)
+{
+    memset(sessionSizes, 0, sizeof(sessionSizes));
+    sessionWidth = 38;
+    sessionHeight = 26;
+    footerHeight = FOOTER_HEIGHT;
+    if (!theme) {
+        load_classic_session_buttons();
+        return;
+    }
+
+    WCHAR path[MAX_PATH];
+    HMODULE style = NULL;
+    if (SUCCEEDED(GetCurrentThemeName(path, ARRAYSIZE(path), NULL, 0, NULL, 0)))
+        style = LoadLibraryExW(path, NULL, LOAD_LIBRARY_AS_DATAFILE);
+    HDC dc = GetDC(window);
+    for (int state = SPLS_NORMAL; state <= SPLS_PRESSED; ++state) {
+        PROPERTYORIGIN origin;
+        if (state == SPLS_PRESSED &&
+            SUCCEEDED(GetThemePropertyOrigin(theme, SPP_LOGOFFBUTTONS, state, TMT_IMAGEFILE, &origin)) &&
+            origin != PO_STATE)
+            continue;
+        SIZE size = style ? session_resource_size(style, state) : (SIZE){0};
+        if (!valid_session_size(size) &&
+            (!dc || FAILED(GetThemePartSize(theme, dc, SPP_LOGOFFBUTTONS, state, NULL, TS_TRUE, &size))))
+            continue;
+        if (valid_session_size(size)) {
+            sessionSizes[state] = size;
+            sessionWidth = max(sessionWidth, size.cx / 3 + 8);
+            sessionHeight = max(sessionHeight, size.cy + 2);
+        }
+    }
+    if (dc) ReleaseDC(window, dc);
+    if (style) FreeLibrary(style);
+    footerHeight = max(FOOTER_HEIGHT, sessionHeight + 18);
+}
+
+static BOOL draw_session_strip(HDC dc, RECT row, int index, int state)
+{
+    SIZE size = sessionSizes[state];
+    if (!size.cx) return FALSE;
+    int cell = size.cx / 3;
+    int x = row.left + (row.right - row.left - cell) / 2;
+    int y = row.top + (row.bottom - row.top - size.cy) / 2;
+    RECT clip = {x, y, x + cell, y + size.cy};
+    if (!IntersectRect(&clip, &clip, &row)) return FALSE;
+    RECT image = {x - cell * index, y, x - cell * index + size.cx, y + size.cy};
+    return SUCCEEDED(DrawThemeBackground(theme, dc, SPP_LOGOFFBUTTONS, state, &image, &clip));
+}
+
+static void paint_session_icon(HDC dc, RECT row, BOOL logoff, int state)
 {
     int index = logoff ? 1 : 2;
-    int state = active && theme && IsThemePartDefined(theme, SPP_LOGOFFBUTTONS, SPLS_HOT) ?
-                SPLS_HOT : SPLS_NORMAL;
-    SIZE strip;
-    int cell;
-    if (theme && SUCCEEDED(GetThemePartSize(theme, dc, SPP_LOGOFFBUTTONS, state, NULL, TS_TRUE, &strip)) &&
-        session_strip(strip, &cell)) {
-        int x = (row.left + row.right - cell) / 2;
-        int y = (row.top + row.bottom - strip.cy) / 2;
-        RECT clip = {x, y, x + cell, y + strip.cy};
-        RECT image = {x - cell * index, y, x - cell * index + strip.cx, y + strip.cy};
-        if (SUCCEEDED(DrawThemeBackground(theme, dc, SPP_LOGOFFBUTTONS, state, &image, &clip)))
-            return;
-    }
-
-    BITMAP bitmap;
-    if (!lunaSessionIcons || !GetObjectW(lunaSessionIcons, sizeof(bitmap), &bitmap) ||
-        !session_strip((SIZE){bitmap.bmWidth, bitmap.bmHeight}, &cell))
+    if (!theme && draw_classic_session_icon(dc, row, index, state != SPLS_NORMAL)) return;
+    if (draw_session_strip(dc, row, index, state) ||
+        (state == SPLS_PRESSED && draw_session_strip(dc, row, index, SPLS_HOT)) ||
+        (state != SPLS_NORMAL && draw_session_strip(dc, row, index, SPLS_NORMAL)))
         return;
 
-    HDC source = CreateCompatibleDC(dc);
-    if (!source) return;
-    HBITMAP previous = SelectObject(source, lunaSessionIcons);
-    if (previous) {
-        int x = (row.left + row.right - cell) / 2;
-        int y = (row.top + row.bottom - bitmap.bmHeight) / 2;
-        COLORREF transparent = GetPixel(source, 0, 0);
-        TransparentBlt(dc, x, y, cell, bitmap.bmHeight,
-                       source, cell * index, 0, cell, bitmap.bmHeight, transparent);
-        SelectObject(source, previous);
+    /* Classic/partial themes still have usable commands without Luna assets. */
+    COLORREF ink = GetSysColor(state == SPLS_NORMAL ? COLOR_BTNTEXT : COLOR_HIGHLIGHTTEXT);
+    if (state != SPLS_NORMAL) FillRect(dc, &row, GetSysColorBrush(COLOR_HIGHLIGHT));
+    HPEN pen = CreatePen(PS_SOLID, 2, ink);
+    if (!pen) return;
+    HPEN old = SelectObject(dc, pen);
+    int x = (row.left + row.right) / 2, y = (row.top + row.bottom) / 2;
+    if (logoff) {
+        MoveToEx(dc, x - 1, y - 7, NULL);
+        LineTo(dc, x - 7, y - 7);
+        LineTo(dc, x - 7, y + 7);
+        LineTo(dc, x - 1, y + 7);
+        MoveToEx(dc, x - 4, y, NULL);
+        LineTo(dc, x + 7, y);
+        MoveToEx(dc, x + 3, y - 4, NULL);
+        LineTo(dc, x + 7, y);
+        LineTo(dc, x + 3, y + 4);
+    } else {
+        Arc(dc, x - 7, y - 6, x + 8, y + 8, x - 4, y - 6, x + 4, y - 6);
+        MoveToEx(dc, x, y - 8, NULL);
+        LineTo(dc, x, y + 1);
     }
-    DeleteDC(source);
+    SelectObject(dc, old);
+    DeleteObject(pen);
 }
 
 static LRESULT CALLBACK action_hover(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
                                      UINT_PTR subclass, DWORD_PTR data)
 {
+    if (message == WM_ERASEBKGND) return 1;
+
     if (data && message == WM_LBUTTONDOWN)
         SendMessageW(window, WM_CHANGEUISTATE, MAKEWPARAM(UIS_SET, UISF_HIDEFOCUS), 0);
     if (message == WM_MOUSEMOVE && hoveredAction != hwnd) {
@@ -2311,7 +3104,7 @@ static LRESULT CALLBACK action_hover(HWND hwnd, UINT message, WPARAM wParam, LPA
     return DefSubclassProc(hwnd, message, wParam, lParam);
 }
 
-static void paint_action(const DRAWITEMSTRUCT *draw)
+static void render_action(const DRAWITEMSTRUCT *draw)
 {
     const BOOL power = draw->CtlID == SESSION_LOGOFF || draw->CtlID == SESSION_SHUTDOWN;
     const int link = power ? -1 : (int)draw->CtlID - SYSTEM_FIRST;
@@ -2335,8 +3128,9 @@ static void paint_action(const DRAWITEMSTRUCT *draw)
         FillRect(dc, &bounds, GetSysColorBrush(COLOR_BTNFACE));
     }
     if (power) {
-        BOOL highlighted = hoveredButton || (draw->itemState & (ODS_HOTLIGHT | ODS_SELECTED));
-        paint_session_icon(dc, bounds, draw->CtlID == SESSION_LOGOFF, highlighted);
+        int state = draw->itemState & ODS_SELECTED ? SPLS_PRESSED :
+                    hoveredButton || (draw->itemState & ODS_HOTLIGHT) ? SPLS_HOT : SPLS_NORMAL;
+        paint_session_icon(dc, bounds, draw->CtlID == SESSION_LOGOFF, state);
         if ((draw->itemState & ODS_FOCUS) && !(draw->itemState & ODS_NOFOCUSRECT) &&
             !(SendMessageW(draw->hwndItem, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) {
             InflateRect(&bounds, -2, -1);
@@ -2452,8 +3246,55 @@ static void load_fold_glyphs(void)
     if (dc) DeleteDC(dc);
 }
 
-static void paint_utility(const DRAWITEMSTRUCT *draw)
+static void render_folder_caption_button(const DRAWITEMSTRUCT *draw)
 {
+    HDC dc = draw->hDC;
+    RECT bounds = draw->rcItem;
+    POINT origin = {0, 0};
+    MapWindowPoints(draw->hwndItem, folderCard, &origin, 1);
+    RECT caption = folder_caption_bounds(client(folderCard).right);
+    OffsetRect(&caption, -origin.x, -origin.y);
+    COLORREF ink = paint_folder_caption(dc, caption);
+    BOOL pressed = (draw->itemState & ODS_SELECTED) != 0;
+    BOOL hot = hoveredAction == draw->hwndItem || (draw->itemState & ODS_HOTLIGHT);
+    if (draw->CtlID == FOLDER_CLOSE) {
+        int state = pressed ? CBS_PUSHED : hot ? CBS_HOT : CBS_NORMAL;
+        if (!draw_folder_window_part(dc, WP_SMALLCLOSEBUTTON, state, &bounds)) {
+            RECT glyph = bounds;
+            DrawFrameControl(dc, &glyph, DFC_CAPTION, DFCS_CAPTIONCLOSE | (pressed ? DFCS_PUSHED : 0));
+        }
+    } else {
+        if (pressed || hot) {
+            FillRect(dc, &bounds, GetSysColorBrush(COLOR_HIGHLIGHT));
+            ink = GetSysColor(COLOR_HIGHLIGHTTEXT);
+        }
+        HPEN pen = CreatePen(PS_SOLID, 1, ink);
+        if (pen) {
+            HPEN old = SelectObject(dc, pen);
+            int x = (bounds.left + bounds.right) / 2 + pressed;
+            int y = (bounds.top + bounds.bottom) / 2 + pressed;
+            MoveToEx(dc, x + 5, y, NULL);
+            LineTo(dc, x - 5, y);
+            MoveToEx(dc, x, y - 4, NULL);
+            LineTo(dc, x - 4, y);
+            LineTo(dc, x + 1, y + 5);
+            SelectObject(dc, old);
+            DeleteObject(pen);
+        }
+    }
+    if ((draw->itemState & ODS_FOCUS) && !(draw->itemState & ODS_NOFOCUSRECT) &&
+        !(SendMessageW(draw->hwndItem, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) {
+        InflateRect(&bounds, -2, -2);
+        DrawFocusRect(dc, &bounds);
+    }
+}
+
+static void render_utility(const DRAWITEMSTRUCT *draw)
+{
+    if (!folderPage && (draw->CtlID == FOLDER_BACK || draw->CtlID == FOLDER_CLOSE)) {
+        render_folder_caption_button(draw);
+        return;
+    }
     HDC dc = draw->hDC;
     RECT bounds = draw->rcItem;
     BOOL footer = draw->CtlID == OPTIONS;
@@ -2515,14 +3356,86 @@ static void paint_utility(const DRAWITEMSTRUCT *draw)
     SelectObject(dc, previous);
 }
 
+static void paint_button(const DRAWITEMSTRUCT *draw, BOOL utility)
+{
+    DRAWITEMSTRUCT buffered = *draw;
+    buffered.hDC = begin_buffer(&actionBuffer, draw->hDC, draw->rcItem);
+    if (utility) render_utility(&buffered);
+    else render_action(&buffered);
+    end_buffer(&actionBuffer, draw->hDC, buffered.hDC, draw->rcItem);
+}
+
+static BOOL is_footer_button(HWND child)
+{
+    if (child == options || child == logoffButton || child == shutdownButton) return TRUE;
+    int id = GetDlgCtrlID(child);
+    return !sidebar_visible() && id >= SYSTEM_FIRST &&
+           id < SYSTEM_FIRST + (int)ARRAYSIZE(systemButtons) && footer_link_slot(id - SYSTEM_FIRST) >= 0;
+}
+
+/* StartXP paints the footer as a single surface. Its child buttons still
+   handle mouse and keyboard input and can repaint individually on interaction. */
+static BOOL paint_footer(HDC screen, HDC base, RECT band)
+{
+    if (!RectVisible(screen, &band)) return FALSE;
+    HDC dc = begin_buffer(&footerBuffer, screen, band);
+    if (dc == screen) return FALSE;
+    BOOL copied = BitBlt(dc, band.left, band.top, band.right - band.left, band.bottom - band.top,
+                         base, band.left, band.top, SRCCOPY);
+    if (copied) {
+        for (HWND button = GetWindow(window, GW_CHILD); button; button = GetWindow(button, GW_HWNDNEXT)) {
+            if (!IsWindowVisible(button) || !is_footer_button(button)) continue;
+            RECT bounds;
+            if (!GetWindowRect(button, &bounds)) continue;
+            MapWindowPoints(NULL, window, (POINT *)&bounds, 2);
+            int saved = SaveDC(dc);
+            if (!saved) continue;
+            OffsetViewportOrgEx(dc, bounds.left, bounds.top, NULL);
+            RECT item = {0, 0, bounds.right - bounds.left, bounds.bottom - bounds.top};
+            IntersectClipRect(dc, 0, 0, item.right, item.bottom);
+            LRESULT state = SendMessageW(button, BM_GETSTATE, 0, 0);
+            UINT flags = (state & BST_PUSHED ? ODS_SELECTED : 0) | (GetFocus() == button ? ODS_FOCUS : 0);
+            DRAWITEMSTRUCT draw = {ODT_BUTTON, (UINT)GetDlgCtrlID(button), 0, ODA_DRAWENTIRE,
+                                   flags, button, dc, item, 0};
+            if (button == options) render_utility(&draw);
+            else render_action(&draw);
+            RestoreDC(dc, saved);
+        }
+        return end_buffer(&footerBuffer, screen, dc, band);
+    } else {
+        RestoreDC(dc, footerBuffer.saved);
+        footerBuffer.saved = 0;
+    }
+    return FALSE;
+}
+
+static void clip_launcher_children(HDC dc, BOOL footerComposed)
+{
+    for (HWND child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        if (!IsWindowVisible(child) || (footerComposed && is_footer_button(child))) continue;
+        RECT bounds;
+        if (!GetWindowRect(child, &bounds)) continue;
+        MapWindowPoints(NULL, window, (POINT *)&bounds, 2);
+        ExcludeClipRect(dc, bounds.left, bounds.top, bounds.right, bounds.bottom);
+    }
+}
+
 static void close_theme(void)
 {
+    clear_panel_cache();
+    for (size_t i = 0; i < ARRAYSIZE(classicSessionImages); ++i) {
+        if (classicSessionImages[i]) DeleteObject(classicSessionImages[i]);
+        classicSessionImages[i] = NULL;
+    }
+    if (classicSessionDC) DeleteDC(classicSessionDC);
+    classicSessionDC = NULL;
     if (theme) CloseThemeData(theme);
     if (explorerTheme) CloseThemeData(explorerTheme);
     if (folderWindowTheme) CloseThemeData(folderWindowTheme);
     if (ownsMenuFont) DeleteObject(menuFont);
     if (headingFont) DeleteObject(headingFont);
     if (folderFont) DeleteObject(folderFont);
+    if (folderCaptionFont) DeleteObject(folderCaptionFont);
     if (accountFont) DeleteObject(accountFont);
 }
 
@@ -2531,6 +3444,7 @@ static void load_theme(void)
     close_theme();
     ++themeRevision;
     theme = OpenThemeData(window, L"StartPanel");
+    measure_session_buttons();
     explorerTheme = OpenThemeData(content, L"ExplorerBar");
     folderWindowTheme = OpenThemeData(folderCard, L"Window");
     load_fold_glyphs();
@@ -2540,19 +3454,6 @@ static void load_theme(void)
         int height = nativeHeader.bottom - nativeHeader.top;
         if (height >= XP_ACCOUNT_HEIGHT && height <= 96)
             accountHeight = height;
-    }
-    programLeftEdge = CLASSIC_EDGE;
-    programRightEdge = CLASSIC_EDGE;
-    MARGINS sizing = {0};
-    if (theme && SUCCEEDED(GetThemeMargins(theme, NULL, SPP_PROGLIST, 0,
-                                           TMT_SIZINGMARGINS, NULL, &sizing)) &&
-        sizing.cxLeftWidth > 0) {
-        programLeftEdge = sizing.cxLeftWidth;
-    }
-    if (theme && SUCCEEDED(GetThemeMargins(theme, NULL, SPP_PLACESLIST, 0,
-                                           TMT_SIZINGMARGINS, NULL, &sizing)) &&
-        sizing.cxRightWidth > 0) {
-        programRightEdge = sizing.cxRightWidth;
     }
     placesText = panel_text(SPP_PLACESLIST, COLOR_BTNTEXT);
     COLORREF programBackground = theme_sample(SPP_PROGLIST, COLOR_WINDOW);
@@ -2570,8 +3471,15 @@ static void load_theme(void)
     ownsMenuFont = FALSE;
     headingFont = NULL;
     folderFont = NULL;
+    folderCaptionFont = NULL;
+    cardFrameX = max(1, GetSystemMetrics(SM_CXSIZEFRAME));
+    cardFrameY = max(1, GetSystemMetrics(SM_CYSIZEFRAME));
+    cardCaptionHeight = max(16, GetSystemMetrics(SM_CYSMCAPTION));
+    cardCaptionButton.cx = max(12, GetSystemMetrics(SM_CXSMSIZE));
+    cardCaptionButton.cy = max(12, min(cardCaptionHeight, GetSystemMetrics(SM_CYSMSIZE)));
     accountFont = NULL;
     if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, metrics.cbSize, &metrics, 0)) {
+        folderCaptionFont = CreateFontIndirectW(&metrics.lfSmCaptionFont);
         font = metrics.lfMenuFont;
         menuFont = CreateFontIndirectW(&font);
         ownsMenuFont = menuFont != NULL;
@@ -2854,6 +3762,8 @@ static HBITMAP load_account_picture(void)
 
 static void refresh_account(BOOL refreshPicture)
 {
+    WCHAR previousName[ARRAYSIZE(accountDisplayName)];
+    lstrcpyW(previousName, accountDisplayName);
     WCHAR currentName[ARRAYSIZE(accountName)];
     DWORD length = ARRAYSIZE(currentName);
     if (GetUserNameW(currentName, &length)) lstrcpyW(accountName, currentName);
@@ -2864,11 +3774,13 @@ static void refresh_account(BOOL refreshPicture)
             lstrcpynW(accountDisplayName, userInfo->usri10_full_name, ARRAYSIZE(accountDisplayName));
         NetApiBufferFree(userInfo);
     }
+    if (lstrcmpW(previousName, accountDisplayName)) windowSurfaceValid = FALSE;
     if (!refreshPicture) return;
     HBITMAP picture = load_account_picture();
     if (picture) {
         if (accountPicture) DeleteObject(accountPicture);
         accountPicture = picture;
+        windowSurfaceValid = FALSE;
     }
 }
 
@@ -3058,7 +3970,8 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
                                     content, NULL, GetModuleHandleW(NULL), NULL);
         folderBack = control(L"BUTTON", tr(L"Back", L"Назад"), WS_TABSTOP | BS_OWNERDRAW, FOLDER_BACK);
         SetWindowSubclass(folderBack, action_hover, 1, 1);
-        folderClose = control(L"BUTTON", tr(L"Close", L"Закрыть"), WS_TABSTOP, FOLDER_CLOSE);
+        folderClose = control(L"BUTTON", tr(L"Close", L"Закрыть"), WS_TABSTOP | BS_OWNERDRAW, FOLDER_CLOSE);
+        SetWindowSubclass(folderClose, action_hover, 1, 0);
         folderList = control(WC_LISTVIEWW, L"", WS_TABSTOP | LVS_ICON | LVS_SINGLESEL |
                              LVS_AUTOARRANGE | LVS_SHAREIMAGELISTS | LVS_NOLABELWRAP, 0);
         SetParent(folderBack, folderCard);
@@ -3086,7 +3999,6 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
         shutdownButton = control(L"BUTTON", tr(L"Turn Off Computer", L"Выключение компьютера"), WS_TABSTOP | BS_OWNERDRAW, SESSION_SHUTDOWN);
         SetWindowSubclass(logoffButton, action_hover, 1, 0);
         SetWindowSubclass(shutdownButton, action_hover, 1, 0);
-        lunaSessionIcons = load_luna_bitmap(L"BLUE_STARTPANELLOGOFFBUTTONS_BMP");
         lunaAvatarFrame = load_luna_bitmap(L"BLUE_USERTILEBACKGROUND_BMP");
         load_theme();
         return content && search && view && pinsToggle && options &&
@@ -3095,57 +4007,72 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
     case WM_SIZE:
         layout();
         return 0;
+    case WM_ERASEBKGND:
+        return 1;
     case WM_PAINT: {
         PAINTSTRUCT paint;
-        HDC dc = BeginPaint(hwnd, &paint);
+        HDC screen = BeginPaint(hwnd, &paint);
         RECT rect = client(hwnd);
-        paint_account(dc, rect.right);
-        RECT searchBar = {0, accountHeight, rect.right, accountHeight + SEARCH_BAR_HEIGHT};
-        RECT footer = menu_band(SPP_LOGOFF);
-        draw_panel(dc, searchBar, SPP_PLACESLIST, COLOR_BTNFACE);
-        RECT programs = {sidebar_visible() ? SIDEBAR_WIDTH : 0, searchBar.bottom,
-                         rect.right, footer.top};
-        if (sidebar_visible()) {
-            RECT sidebar = menu_band(SPP_PLACESLIST);
-            RECT visible = {sidebar.left, sidebar.top, SIDEBAR_WIDTH, sidebar.bottom};
-            int saved = SaveDC(dc);
-            if (saved) {
-                IntersectClipRect(dc, visible.left, visible.top, visible.right, visible.bottom);
-                draw_panel(dc, sidebar, SPP_PLACESLIST, COLOR_BTNFACE);
-                RestoreDC(dc, saved);
-            } else {
-                FillRect(dc, &visible, GetSysColorBrush(COLOR_BTNFACE));
-            }
-            if ((enabledSystemLinks & 3u) && (enabledSystemLinks & ~3u)) {
-                HWND last = systemButtons[enabledSystemLinks & 2u ? 1 : 0];
-                RECT row;
-                if (GetWindowRect(last, &row)) {
-                    MapWindowPoints(NULL, hwnd, (POINT *)&row, 2);
-                    int ruleY = row.bottom + (row.bottom - row.top >= 25 ? 4 : 1);
-                    RECT rule = {max(15, programLeftEdge + 8), ruleY, SIDEBAR_WIDTH - 15, ruleY + 1};
-                    FillRect(dc, &rule, GetSysColorBrush(COLOR_3DSHADOW));
+        HDC dc = begin_buffer(&windowBuffer, screen, rect);
+        if (dc == screen) clip_launcher_children(screen, FALSE);
+        /* Exposures from another window or a moving folder do not change the
+           root surface. In particular, do not rerun UxTheme/GetPixel for every
+           step of Explorer's popup/fade animation on an uncomposited XP desktop. */
+        if (dc == screen || !windowSurfaceValid || windowSurfaceWidth != rect.right ||
+            windowSurfaceHeight != rect.bottom) {
+            FillRect(dc, &rect, GetSysColorBrush(COLOR_BTNFACE));
+            paint_account(dc, rect.right);
+            RECT searchBar = {0, accountHeight, rect.right, accountHeight + SEARCH_BAR_HEIGHT};
+            RECT footer = menu_band(SPP_LOGOFF);
+            draw_panel(dc, menu_band(SPP_PLACESLIST), SPP_PLACESLIST, COLOR_BTNFACE);
+            RECT programs = {sidebar_visible() ? SIDEBAR_WIDTH : 0, searchBar.bottom,
+                             rect.right, footer.top};
+            if (sidebar_visible()) {
+                if ((enabledSystemLinks & 3u) && (enabledSystemLinks & ~3u)) {
+                    HWND last = systemButtons[enabledSystemLinks & 2u ? 1 : 0];
+                    RECT row;
+                    if (GetWindowRect(last, &row)) {
+                        MapWindowPoints(NULL, hwnd, (POINT *)&row, 2);
+                        int ruleY = row.bottom + (row.bottom - row.top >= 25 ? 4 : 1);
+                        RECT rule = {15, ruleY, SIDEBAR_WIDTH - 15, ruleY + 1};
+                        FillRect(dc, &rule, GetSysColorBrush(COLOR_3DSHADOW));
+                    }
                 }
             }
+            paint_program_frame(dc, programs);
+            paint_header_separator(dc, menu_band(SPP_PLACESLIST));
+            paint_body_frame(dc, menu_band(SPP_PLACESLIST));
+            if (systemIcons[SEARCH_LINK])
+                DrawIconEx(dc, 23, accountHeight + 14, systemIcons[SEARCH_LINK], 16, 16, 0, NULL, DI_NORMAL);
+            draw_panel(dc, footer, SPP_LOGOFF, COLOR_BTNFACE);
+            if (!theme) {
+                RECT searchDivider = searchBar;
+                searchDivider.top = searchDivider.bottom - CLASSIC_EDGE;
+                DrawEdge(dc, &searchDivider, EDGE_ETCHED, BF_TOP);
+                DrawEdge(dc, &footer, EDGE_ETCHED, BF_TOP);
+                DrawEdge(dc, &rect, EDGE_RAISED, BF_RECT);
+            }
+            windowSurfaceValid = dc != screen;
+            windowSurfaceWidth = rect.right;
+            windowSurfaceHeight = rect.bottom;
         }
-        paint_program_frame(dc, programs);
-        RECT leftPane = {0, searchBar.top, sidebar_visible() ? SIDEBAR_WIDTH : searchBar.right,
-                         sidebar_visible() ? programs.bottom : searchBar.bottom};
-        if (theme) paint_outer_edge(dc, leftPane, TRUE);
-        paint_program_separator(dc, searchBar);
-        paint_program_separator(dc, (RECT){0, programs.top, programs.right, programs.bottom});
-        if (systemIcons[SEARCH_LINK])
-            DrawIconEx(dc, 23, accountHeight + 14, systemIcons[SEARCH_LINK], 16, 16, 0, NULL, DI_NORMAL);
-        draw_panel(dc, footer, SPP_LOGOFF, COLOR_BTNFACE);
-        if (!theme) {
-            RECT searchDivider = searchBar;
-            searchDivider.top = searchDivider.bottom - CLASSIC_EDGE;
-            DrawEdge(dc, &searchDivider, EDGE_ETCHED, BF_TOP);
-            DrawEdge(dc, &footer, EDGE_ETCHED, BF_TOP);
-            DrawEdge(dc, &rect, EDGE_RAISED, BF_RECT);
+        if (dc != screen) {
+            RECT footer = menu_band(SPP_LOGOFF);
+            BOOL composed = paint_footer(screen, dc, footer);
+            clip_launcher_children(screen, composed);
+            if (composed) ExcludeClipRect(screen, footer.left, footer.top, footer.right, footer.bottom);
+            end_buffer(&windowBuffer, screen, dc, rect);
         }
         EndPaint(hwnd, &paint);
         return 0;
     }
+    case WM_DISPLAYCHANGE:
+        release_buffer(&windowBuffer);
+        release_buffer(&contentBuffer);
+        release_buffer(&actionBuffer);
+        release_buffer(&footerBuffer);
+        release_buffer(&folderBuffer);
+        /* fall through */
     case WM_THEMECHANGED:
     case WM_SYSCOLORCHANGE:
     case WM_SETTINGCHANGE:
@@ -3176,6 +4103,9 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
     case WM_MOUSEWHEEL:
         scroll_wheel(wParam);
         return 0;
+    case ORDER_MENU:
+        order_below_shell();
+        return 0;
     case CHECK_FOREGROUND: {
         HWND foreground = GetForegroundWindow();
         if (foreground_dismisses_menu(foreground, (HWND)wParam))
@@ -3199,13 +4129,14 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
         toggle_menu();
         return 0;
     case WM_DRAWITEM:
-        if (wParam == PINS_TOGGLE || wParam == VIEW || wParam == OPTIONS || wParam == FOLDER_BACK) {
-            paint_utility((const DRAWITEMSTRUCT *)lParam);
+        if (wParam == PINS_TOGGLE || wParam == VIEW || wParam == OPTIONS ||
+            wParam == FOLDER_BACK || wParam == FOLDER_CLOSE) {
+            paint_button((const DRAWITEMSTRUCT *)lParam, TRUE);
             return TRUE;
         }
         if ((wParam >= SYSTEM_FIRST && wParam < SYSTEM_FIRST + ARRAYSIZE(systemButtons)) ||
             wParam == SESSION_LOGOFF || wParam == SESSION_SHUTDOWN) {
-            paint_action((const DRAWITEMSTRUCT *)lParam);
+            paint_button((const DRAWITEMSTRUCT *)lParam, FALSE);
             return TRUE;
         }
         break;
@@ -3238,6 +4169,8 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
     case WM_NOTIFY: {
         const NMHDR *notification = (const NMHDR *)lParam;
         if (notification->hwndFrom == folderList) {
+            if (notification->code == NM_CUSTOMDRAW)
+                return paint_folder_recent((NMLVCUSTOMDRAW *)lParam);
             if (notification->code == LVN_ITEMACTIVATE)
                 activate_folder_item(((const NMITEMACTIVATE *)lParam)->iItem);
             if (notification->code == LVN_GETINFOTIPW) {
@@ -3253,8 +4186,8 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
         stop_shortcut_drag_image();
         stop_folder_slide();
         if (foregroundHook) UnhookWinEvent(foregroundHook);
+        if (shellOrderHook) UnhookWinEvent(shellOrderHook);
         if (accountPicture) DeleteObject(accountPicture);
-        if (lunaSessionIcons) DeleteObject(lunaSessionIcons);
         if (lunaAvatarFrame) DeleteObject(lunaAvatarFrame);
         if (backIcon) DestroyIcon(backIcon);
         for (size_t i = 0; i < ARRAYSIZE(viewIcons); ++i)
@@ -3268,6 +4201,11 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPAR
         }
         UnregisterHotKey(hwnd, 1);
         close_theme();
+        release_buffer(&windowBuffer);
+        release_buffer(&contentBuffer);
+        release_buffer(&actionBuffer);
+        release_buffer(&footerBuffer);
+        release_buffer(&folderBuffer);
         PostQuitMessage(0);
         return 0;
     }
@@ -3346,10 +4284,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
     cls.hCursor = LoadCursorW(NULL, IDC_ARROW);
     cls.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     cls.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_STARTXP));
+    cls.hbrBackground = NULL;
     cls.lpszClassName = L"StartXP.Launcher";
     if (!RegisterClassW(&cls)) return 1;
     HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, cls.lpszClassName, L"StartXP",
-                               WS_POPUP | WS_CLIPCHILDREN,
+                               WS_POPUP,
                                0, 0, menuWidth, menuHeight, NULL, NULL, instance, NULL);
     if (!hwnd) return 1;
     if (!RegisterHotKey(hwnd, 1, MOD_CONTROL | MOD_SHIFT, VK_SPACE))
@@ -3368,6 +4307,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
             MessageBoxW(hwnd, tr(L"Some Start inputs could not be hooked. Use Ctrl+Shift+Space.", L"Не удалось перехватить некоторые команды меню «Пуск». Используйте Ctrl+Shift+Space."),
                         L"StartXP", MB_ICONWARNING);
     }
+    shellOrderHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_REORDER,
+                                     NULL, observe_shell_order, 0, 0,
+                                     WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     const int folders[] = {CSIDL_STARTMENU, CSIDL_COMMON_STARTMENU};
     for (size_t i = 0; i < ARRAYSIZE(folders); ++i) {
         if (SUCCEEDED(SHGetFolderPathW(NULL, folders[i], NULL, SHGFP_TYPE_CURRENT, roots[i])))
@@ -3415,6 +4357,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
         if (message.message == WM_MOUSEWHEEL && message.hwnd != folderList &&
             (message.hwnd == hwnd || IsChild(hwnd, message.hwnd))) {
             SendMessageW(hwnd, SCROLL_MENU, message.wParam, message.lParam);
+            continue;
+        }
+        if (IsWindowVisible(folderCard) && IsChild(folderCard, message.hwnd) &&
+            wcsrchr(openFolder, L'\\') &&
+            ((message.message == WM_KEYDOWN && message.wParam == VK_BACK) ||
+             (message.message == WM_SYSKEYDOWN && message.wParam == VK_LEFT &&
+              (message.lParam & (1L << 29))))) {
+            parent_folder();
             continue;
         }
         if (IsWindowVisible(hwnd) && message.message == WM_KEYDOWN &&
